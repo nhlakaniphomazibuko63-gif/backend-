@@ -1,0 +1,24 @@
+{
+  "name": "nt-technologies-production-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "NT Technologies API for Firebase Auth, Firestore, PayFast, Cloudinary and LiveKit",
+  "main": "server.js",
+  "engines": {
+    "node": ">=20 <23"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "check": "node --check server.js && node --check src/routes/auth.js && node --check src/routes/reels.js && node --check src/routes/social.js && node --check src/routes/payments.js && node --check src/routes/live.js && node --check src/routes/social-gifts.js && node --check src/lib/firebase.js && node --check src/lib/payfast.js"
+  },
+  "dependencies": {
+    "@livekit/server-sdk": "^2.13.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "firebase-admin": "^13.0.2",
+    "helmet": "^8.0.0"
+  }
+}

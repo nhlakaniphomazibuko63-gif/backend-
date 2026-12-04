@@ -1,0 +1,86 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null && request.auth.token.phone is string; }
+    function myPhone() { return request.auth.token.phone; }
+    function ownerOf(data) { return signedIn() && (data.userId == myPhone() || data.userPhone == myPhone()); }
+    function followingOwner(owner) {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(myPhone())/following/$(owner));
+    }
+    function friendsWith(owner) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(myPhone())/contacts/$(owner))
+        && exists(/databases/$(database)/documents/users/$(owner)/contacts/$(myPhone()));
+    }
+    function canReadReel(data) {
+      return data.privacy == 'public'
+        || ownerOf(data)
+        || (data.privacy == 'followers' && followingOwner(data.userId))
+        || (data.privacy == 'friends' && friendsWith(data.userId));
+    }
+
+    // Existing phone-number document IDs are retained. Public profile fields can be read by signed-in users.
+    match /users/{phone} {
+      allow read: if signedIn();
+      allow create, update, delete: if signedIn() && myPhone() == phone;
+      match /following/{targetPhone} {
+        allow read: if signedIn() && myPhone() == phone;
+        allow write: if false; // Follow changes go through the authenticated API.
+      }
+      match /followers/{followerPhone} {
+        allow read: if signedIn() && (myPhone() == phone || myPhone() == followerPhone);
+        allow write: if false;
+      }
+      match /contacts/{otherPhone} {
+        allow read: if signedIn() && (myPhone() == phone || myPhone() == otherPhone);
+        allow write: if signedIn() && myPhone() == phone;
+      }
+    }
+
+    match /reels/{reelId} {
+      // Public content can be read without login. Restricted content requires a valid phone identity.
+      allow read: if resource.data.privacy == 'public' || canReadReel(resource.data);
+      // Creation, edits, and deletion go through the trusted API so owner/metadata cannot be forged.
+      allow create, update, delete: if false;
+      match /comments/{commentId} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false; // API writes comments and count atomically.
+      }
+      match /likes/{phone} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false;
+      }
+      match /saves/{phone} {
+        allow read: if signedIn() && myPhone() == phone;
+        allow write: if false;
+      }
+      match /shares/{shareId} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false;
+      }
+      match /gifts/{giftId} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false;
+      }
+      match /viewers/{phone} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false;
+      }
+      match /liveComments/{commentId} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false;
+      }
+    }
+
+    match /coinPayments/{paymentId} {
+      allow read: if signedIn() && resource.data.phone == myPhone();
+      allow write: if false;
+    }
+    match /walletLedger/{entryId} {
+      allow read: if signedIn() && resource.data.phone == myPhone();
+      allow write: if false;
+    }
+    match /platformAccounts/{id} { allow read, write: if false; }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
