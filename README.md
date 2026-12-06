@@ -150,3 +150,33 @@ Both handlers re-check the caller's normalized phone number against `ADMIN_PHONE
 Analytics are derived from the existing Firestore `users`, `reels`, `walletLedger`, `premiumRequests`, `withdrawals`, and `subscriptions` collections. Platform fees use the ledger's `feeCents` / `platformEarningsCents`; premium product revenue uses approved Selar requests at the configured R199 / R20 prices. Dates are grouped in South African time (Africa/Johannesburg). Collection reads are paginated up to 50,000 documents each; responses flag `dataTruncated` if that safety ceiling is reached. Missing collections or records are shown as zero. Subscription active counts use active records in `subscriptions` and `users/{phone}.subscription` when present.
 
 These endpoints do not alter payment processing, create revenue, or settle payouts. They are reporting endpoints only.
+
+## HOTFIX 5 — authenticated Profile features
+
+The HOTFIX 5 profile router is mounted at `/api/profile` behind Firebase ID-token verification. All owner-scoped paths derive the phone number from the verified token; clients cannot choose another user's profile path.
+
+- Drafts: `GET/POST /api/profile/drafts`, `PUT/DELETE /api/profile/drafts/:id`, `POST /api/profile/drafts/:id/publish`.
+- Collections: `GET/POST /api/profile/collections`, `GET /api/profile/collections/:id/items`, `POST /api/profile/collections/:id/items`, `DELETE /api/profile/collections/:id/items/:reelId`, `DELETE /api/profile/collections/:id`.
+- Sounds: `GET /api/profile/sounds` (my used sounds), `GET /api/profile/sounds/discover`, `GET /api/profile/sounds/saved`, `GET /api/profile/sounds/:id`, `POST /api/profile/sounds/:id/use`, `POST /api/profile/sounds/:id/save`, `POST /api/profile/sounds/:id/register`.
+- Reposts: `GET /api/profile/reposts`, `POST/DELETE /api/profile/reposts/:reelId`.
+- Profile interaction lists: `GET /api/profile/interactions/likedReels` and `/savedReels`.
+
+Like/save operations remain on the existing authenticated `/api/reels/:reelId/like` and `/save` endpoints and now mirror their state into the signed-in user's `likedReels` / `savedReels` Profile collections in the same Firestore transaction. Reposts mirror both the Reel `reposts` edge and the owner's `repostedReels` list atomically.
+
+Firestore Rules are unchanged and remain enabled. These endpoints use Firebase Admin only after verified Firebase ID-token authentication. No payment, PayFast, Vault, Withdraw, Owner Analytics, or Firestore rules files were changed for HOTFIX 5.
+
+## Cloudinary deletion environment variables
+
+Set these three secrets in Render Environment (never in frontend source):
+
+- `CLOUDINARY_CLOUD_NAME`
+- `CLOUDINARY_API_KEY`
+- `CLOUDINARY_API_SECRET`
+
+## HOTFIX 5 release sequence
+
+1. Deploy this backend ZIP first using the existing Render service settings.
+2. Confirm `/health` returns `ok: true` and review Render logs for startup errors.
+3. Set the three Cloudinary variables above in Render and restart the service.
+4. Deploy `NT-TECHNOLOGIES-HOTFIX-5-FINAL.html` as the frontend second.
+5. Run the six live acceptance tests supplied with the release notes. Do not treat syntax checks as substitutes for authenticated browser / live Firestore / Cloudinary tests.
