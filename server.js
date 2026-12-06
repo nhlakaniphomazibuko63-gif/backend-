@@ -47,6 +47,7 @@ app.use('/api',requireFirebaseUser,earningSettlementRoutes);
 app.use('/api/presence',requireFirebaseUser,presenceRoutes);
 app.use('/api/reels',requireFirebaseUser,reelRoutes);
 app.use('/api/profile',requireFirebaseUser,profileRoutes);
+app.use('/api/businesses',requireFirebaseUser,require('./src/routes/businesses'));
 app.use('/api/gifts',requireFirebaseUser,giftRoutes);
 app.use('/api/live',requireFirebaseUser,liveRoutes);
 app.get('/payment-return',(_req,res)=>res.status(200).send('<!doctype html><meta name="viewport" content="width=device-width"><title>NT Technologies</title><h2>Payment return received</h2><p>Your coins are added only after PayFast confirms the transaction. Return to NT Technologies.</p>'));

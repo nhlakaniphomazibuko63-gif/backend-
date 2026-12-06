@@ -180,3 +180,13 @@ Set these three secrets in Render Environment (never in frontend source):
 3. Set the three Cloudinary variables above in Render and restart the service.
 4. Deploy `NT-TECHNOLOGIES-HOTFIX-5-FINAL.html` as the frontend second.
 5. Run the six live acceptance tests supplied with the release notes. Do not treat syntax checks as substitutes for authenticated browser / live Firestore / Cloudinary tests.
+
+
+## HOTFIX 7 additions
+
+- `GET /api/profile/subscriptions` returns only subscriptions belonging to the authenticated phone account.
+- `/api/businesses` provides authenticated, owner-scoped business-page listing, creation, update and deletion. The server supplies `ownerPhone` from the verified token; clients cannot mark a business page as paid.
+- `/api/premium/status` grants the configured owner phone `0634557784` the Business Page and Hide Live entitlements without changing Selar verification for other users.
+- Firestore security rules remain unchanged and enabled. The new business-page writes are performed by the authenticated backend, not by opening client rules.
+
+Deploy the backend before replacing the frontend. No deployment or Git push was performed during this build.
