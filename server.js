@@ -16,6 +16,8 @@ const giftRoutes=require('./src/routes/social-gifts');
 const liveRoutes=require('./src/routes/live');
 const reelRoutes=require('./src/routes/reels');
 const profileRoutes=require('./src/routes/profile');
+const commentRoutes=require('./src/routes/comments');
+const searchRoutes=require('./src/routes/search');
 const premiumRoutes=require('./src/routes/premium');
 const earningSettlementRoutes=require('./src/routes/earning-settlements');
 const presenceRoutes=require('./src/routes/presence');
@@ -40,6 +42,8 @@ app.post('/api/payments/payfast/itn',asyncRoute(async(req,res)=>{
  });res.status(200).send('OK');
 }));
 app.use('/api/payments',requireFirebaseUser,paymentRoutes);
+app.use('/api/reels',requireFirebaseUser,commentRoutes);
+app.use('/api/search',requireFirebaseUser,searchRoutes);
 app.use('/api',requireFirebaseUser,socialRoutes);
 app.use('/api/premium',requireFirebaseUser,premiumRoutes);
 app.use('/api/owner',requireFirebaseUser,ownerAnalyticsRoutes);

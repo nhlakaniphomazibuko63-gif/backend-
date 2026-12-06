@@ -190,3 +190,28 @@ Set these three secrets in Render Environment (never in frontend source):
 - Firestore security rules remain unchanged and enabled. The new business-page writes are performed by the authenticated backend, not by opening client rules.
 
 Deploy the backend before replacing the frontend. No deployment or Git push was performed during this build.
+
+## HOTFIX 8 — Reels comments, search, business pages and LIVE
+
+HOTFIX 8 adds authenticated, owner/viewer-checked API routes while keeping Firestore rules enabled:
+
+- `src/routes/comments.js` — Reel comments, threaded replies, per-user like/dislike toggles, comment media URLs and optional Tenor GIF search.
+- `src/routes/search.js` — Firestore-backed search for users, posts, photos, videos, sounds, LIVE sessions, places, hashtags and privacy-filtered published businesses.
+- `src/routes/businesses.js` — Business drafts, owner edits, publish/unpublish, privacy filtering, gallery/products, business follows and reviews. Publishing requires the existing Business Page entitlement; the configured owner bypass remains server-side.
+- `src/routes/live.js` — LiveKit room tokens, viewer authorization, live chat/reactions, viewer counts and end-of-live summaries. New sessions are mirrored to both `reels/{id}` (for existing NT feed compatibility) and `lives/{id}`.
+- `src/routes/social.js` — Following feed includes the signed-in creator's own posts and normalizes South African phone variants.
+
+### Additional Render environment variables
+
+Set these in Render without sharing the secret values in chat:
+
+- `LIVEKIT_URL` — LiveKit server URL (required for actual LIVE broadcast).
+- `LIVEKIT_API_KEY` — LiveKit API key (required for actual LIVE broadcast).
+- `LIVEKIT_API_SECRET` — LiveKit API secret (required for actual LIVE broadcast).
+- `TENOR_API_KEY` — optional; enables GIF search in Reel comments. Without it, the sticker pack and comments continue to work, and GIF search reports that it needs configuration.
+
+Keep the existing Cloudinary variables and unsigned upload preset configuration. Do not change Firestore rules to public access. The new API routes require a verified Firebase user token.
+
+### HOTFIX 8 deployment
+
+Deploy this backend before replacing the frontend HTML. Then run `HOTFIX-8-ACCEPTANCE-TESTS.md` using two real NT accounts and a device with camera/microphone permissions. Static syntax checks are not a substitute for those live acceptance tests.
