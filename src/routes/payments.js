@@ -24,7 +24,8 @@ router.post('/payfast/checkout', asyncRoute(async (req,res) => {
   const paymentRef = getDb().collection('coinPayments').doc(); const api = String(process.env.PUBLIC_API_URL || '').replace(/\/$/,'');
   if (!api.startsWith('https://')) throw httpError(503, 'Set PUBLIC_API_URL to your HTTPS Render URL.');
   const fields = {
-    merchant_id: merchantId,
+       merchant_id: merchantId,
+   merchant_key: merchantKey,
     return_url: `${api}/payment-return?payment=${paymentRef.id}`, cancel_url: `${api}/payment-cancel?payment=${paymentRef.id}`,
     notify_url: `${api}/api/payments/payfast/itn`, name_first: 'NT', name_last: 'User',
     email_address: String(req.user.claims.email || 'customer@n-technologies.co.za'), m_payment_id: paymentRef.id,
