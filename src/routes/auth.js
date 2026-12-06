@@ -20,7 +20,7 @@ async function issueToken(phone, profile) {
 router.post('/login', asyncRoute(async (req, res) => {
   const phone = normPhone(req.body.phone); const pin = String(req.body.pin || '');
   if (phone.length < 8 || phone.length > 15 || !/^\d{4,12}$/.test(pin)) throw httpError(400, 'Enter a valid phone number and 4–12 digit PIN.');
-  const ref = getDb().collection('users').doc(phone); const snap = await ref.get();
+  let ref = getDb().collection('users').doc(phone); let snap = await ref.get(); if (!snap.exists && phone.startsWith('27')) { const oldPhone = '0' + phone.slice(2); const snap2 = await getDb().collection('users').doc(oldPhone).get(); if (snap2.exists) { snap = snap2; ref = getDb().collection('users').doc(oldPhone); } }
   if (!snap.exists) throw httpError(404, 'Account not found.', 'account_not_found');
   const data = snap.data() || {}; const supplied = sha256(pin);
   const valid = data.pinHash ? safeEqual(data.pinHash, supplied) : safeEqual(data.pin || '', pin);
