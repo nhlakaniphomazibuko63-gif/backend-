@@ -32,6 +32,28 @@ router.post('/sounds/:id/save',asyncRoute(async(req,res)=>{const id=clean(req.pa
 router.post('/sounds/:id/register',asyncRoute(async(req,res)=>{const id=clean(req.params.id,150),name=clean(req.body.name,180),url=clean(req.body.url,2000);if(!id||!name||!url)throw httpError(400,'Sound ID, name and URL are required.');let parsed;try{parsed=new URL(url);}catch{throw httpError(400,'Invalid sound URL.');}if(parsed.protocol!=='https:')throw httpError(400,'Sound URL must use HTTPS.');await db().collection('sounds').doc(id).set({soundId:id,name,soundUrl:url,uses:admin.firestore.FieldValue.increment(1),updatedAt:ts()},{merge:true});await ownedUser(req).collection('usedSounds').doc(id).set({soundId:id,name,soundUrl:url,usedAt:ts()},{merge:true});res.json({ok:true,id});}));
 router.post('/sounds/:id/use',asyncRoute(async(req,res)=>{const id=clean(req.params.id,150),name=clean(req.body.name,180),url=clean(req.body.url,2000);if(!id||!url)throw httpError(400,'Sound ID and URL are required.');let parsed;try{parsed=new URL(url);}catch{throw httpError(400,'Invalid sound URL.');}if(parsed.protocol!=='https:')throw httpError(400,'Sound URL must use HTTPS.');const ref=ownedUser(req).collection('usedSounds').doc(id);await ref.set({soundId:id,name:name||'Sound',soundUrl:url,usedAt:ts()},{merge:true});await ownedUser(req).collection('listenedSounds').doc(id).set({soundId:id,name:name||'Sound',playedAt:ts()},{merge:true});res.json({ok:true,id});}));
 
+// Subscriptions are read only for the authenticated subscriber; supports the established root and per-user layouts.
+router.get('/subscriptions',asyncRoute(async(req,res)=>{
+  const who=normPhone(phone(req));
+  const local=who.startsWith('27')?'0'+who.slice(2):who;
+  const queries=[
+    db().collection('subscriptions').where('subscriberPhone','==',who).limit(200),
+    db().collection('subscriptions').where('subscriberPhone','==',local).limit(200),
+    db().collection('subscriptions').where('subscriberPhone','==','+'+who).limit(200),
+    db().collection('subscriptions').where('userPhone','==',who).limit(200),
+    db().collection('subscriptions').where('userPhone','==','+'+who).limit(200),
+    ownedUser(req).collection('subscriptions').limit(200)
+  ];
+  const results=await Promise.all(queries.map(q=>q.get().catch(()=>({docs:[]}))));
+  const map=new Map();
+  for(const result of results)for(const d of result.docs){
+    const data=d.data()||{};
+    if(data.subscriberPhone||data.userPhone||d.ref.parent.parent?.id===phone(req))map.set(d.ref.path,{id:d.id,...data});
+  }
+  const items=[...map.values()].sort((a,b)=>time(b.updatedAt||b.createdAt)-time(a.updatedAt||a.createdAt));
+  res.set('Cache-Control','no-store');res.json({items});
+}));
+function time(v){if(!v)return 0;if(typeof v.toMillis==='function')return v.toMillis();const n=Date.parse(v);return Number.isFinite(n)?n:0;}
 router.get('/interactions/:kind',asyncRoute(async(req,res)=>{const kind=String(req.params.kind);if(!['likedReels','savedReels','repostedReels'].includes(kind))throw httpError(400,'Invalid interaction list.');const s=await ownedUser(req).collection(kind).orderBy(kind==='repostedReels'?'repostedAt':kind==='likedReels'?'likedAt':'savedAt','desc').limit(300).get().catch(()=>ownedUser(req).collection(kind).limit(300).get());const out=[];for(const d of s.docs){const id=d.data().reelId||d.id,r=await db().collection('reels').doc(id).get();if(r.exists)out.push({id:r.id,...r.data()});}res.json({items:out});}));
 // Reposts are atomically mirrored to both the Reel edge and the user's Profile list.
 router.get('/reposts',asyncRoute(async(req,res)=>{const s=await ownedUser(req).collection('repostedReels').orderBy('repostedAt','desc').limit(200).get();const out=[];for(const d of s.docs){const id=d.data().reelId||d.id,r=await db().collection('reels').doc(id).get();if(r.exists)out.push({id:r.id,...r.data()});}res.json({items:out});}));
