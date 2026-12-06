@@ -15,6 +15,10 @@ const socialRoutes=require('./src/routes/social');
 const giftRoutes=require('./src/routes/social-gifts');
 const liveRoutes=require('./src/routes/live');
 const reelRoutes=require('./src/routes/reels');
+const premiumRoutes=require('./src/routes/premium');
+const earningSettlementRoutes=require('./src/routes/earning-settlements');
+const presenceRoutes=require('./src/routes/presence');
+const ownerAnalyticsRoutes=require('./src/routes/owner-analytics');
 const {validateItn}=require('./src/lib/payfast');
 
 const app=express();app.set('trust proxy',1);app.disable('x-powered-by');
@@ -36,6 +40,10 @@ app.post('/api/payments/payfast/itn',asyncRoute(async(req,res)=>{
 }));
 app.use('/api/payments',requireFirebaseUser,paymentRoutes);
 app.use('/api',requireFirebaseUser,socialRoutes);
+app.use('/api/premium',requireFirebaseUser,premiumRoutes);
+app.use('/api/owner',requireFirebaseUser,ownerAnalyticsRoutes);
+app.use('/api',requireFirebaseUser,earningSettlementRoutes);
+app.use('/api/presence',requireFirebaseUser,presenceRoutes);
 app.use('/api/reels',requireFirebaseUser,reelRoutes);
 app.use('/api/gifts',requireFirebaseUser,giftRoutes);
 app.use('/api/live',requireFirebaseUser,liveRoutes);

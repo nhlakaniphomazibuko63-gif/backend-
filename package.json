@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "check": "node --check server.js && node --check src/routes/auth.js && node --check src/routes/reels.js && node --check src/routes/social.js && node --check src/routes/payments.js && node --check src/routes/live.js && node --check src/routes/social-gifts.js && node --check src/lib/firebase.js && node --check src/lib/payfast.js"
+    "check": "node --check server.js && node --check src/routes/auth.js && node --check src/routes/reels.js && node --check src/routes/social.js && node --check src/routes/payments.js && node --check src/routes/live.js && node --check src/routes/social-gifts.js && node --check src/routes/premium.js && node --check src/routes/earning-settlements.js && node --check src/routes/presence.js && node --check src/routes/owner-analytics.js && node --check src/lib/firebase.js && node --check src/lib/payfast.js && node --check src/lib/wallet-ledger.js"
   },
   "dependencies": {
     "livekit-server-sdk": "^2.13.3",

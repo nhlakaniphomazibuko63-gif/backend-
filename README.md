@@ -111,3 +111,42 @@ Do not deploy the restrictive `firestore.rules` file until the HTML has been mig
 ## Production readiness limitations
 
 This is a complete backend starter with real server-side operations, but it is not yet independently audited or verified against the live Firebase/PayFast/LiveKit accounts. Before handling real money: add distributed rate limiting, PIN hashing migration to Argon2id/scrypt, payment refund/chargeback handling, payout/KYC/tax workflow, owner admin authorization policy, monitoring/alerts, backups, and independent security review. Do not store real PayFast or LiveKit secrets in source code.
+
+
+## Creator earnings settlement endpoints
+
+The `POST /api/artists/settle`, `POST /api/subscriptions/settle`, and `POST /api/live/reward/settle` endpoints are authenticated and restricted to phones in the existing `ADMIN_PHONES` environment variable. They are manual reconciliation endpoints: an admin must confirm the external payment/reward was actually settled before recording it. Each requires `creatorPhone`, `grossCents`, and a unique `sourceId`. The shared server-side ledger helper applies 75% creator net / 25% NT fee and writes one idempotent `walletLedger` entry, incrementing the same `users/{phone}.creatorEarningsCents` total used by the Vault. These routes do not invent payments or connect external payout providers.
+
+`GET /api/presence/:phone` applies `onlineStatusHidden` for viewers other than the account owner. It is a no-cache privacy response.
+
+### Admin settlement request fields
+
+All three settlement routes require the authenticated NT account phone to be present in the existing `ADMIN_PHONES` environment variable. Example request JSON:
+
+```json
+{
+  "creatorPhone": "27820000000",
+  "grossCents": 10000,
+  "sourceId": "external-settlement-reference-unique-per-source",
+  "whoPhone": "27821111111"
+}
+```
+
+The source ID is namespaced by earning type and hashed into a deterministic Firestore document ID. Repeating the same source reference with the same creator and gross amount returns the existing ledger entry rather than crediting twice. Reusing a reference with different creator or amount is rejected. The endpoints are manual admin reconciliation because the uploaded `main` branch did not contain Artists, subscription, or LIVE-reward payment settlement handlers. An admin should submit only after independently confirming the payment/reward has actually settled.
+
+### Online / Hide Live presence
+
+The frontend writes a per-browser session heartbeat to the signed-in user's existing `users/{phone}` document every 20 seconds. Chat rows, saved contacts, follower/following lists, profile header, search users, and LIVE discovery use this presence data. `onlineStatusHidden: true` always overrides active sessions for other viewers; the owner continues to see their own status as Online. Session heartbeats expire for display after 65 seconds without a refresh. The backend `GET /api/presence/:phone` returns the same viewer-aware policy and disables caching.
+
+## Private owner analytics
+
+Two authenticated endpoints are mounted at `/api/owner`:
+
+- `GET /api/owner/analytics` — growth, fee and premium-sale totals, source breakdown, top creators/gifters, and pending queues.
+- `GET /api/owner/analytics/daily?days=30` — daily chart points (7–90 days).
+
+Both handlers re-check the caller's normalized phone number against `ADMIN_PHONES` on every request and return HTTP 403 for non-admin accounts. The frontend only renders the **NT Insights · Owner Analytics** entry after `/api/premium/status` confirms `admin: true`; this visibility check is convenience only, not the security boundary.
+
+Analytics are derived from the existing Firestore `users`, `reels`, `walletLedger`, `premiumRequests`, `withdrawals`, and `subscriptions` collections. Platform fees use the ledger's `feeCents` / `platformEarningsCents`; premium product revenue uses approved Selar requests at the configured R199 / R20 prices. Dates are grouped in South African time (Africa/Johannesburg). Collection reads are paginated up to 50,000 documents each; responses flag `dataTruncated` if that safety ceiling is reached. Missing collections or records are shown as zero. Subscription active counts use active records in `subscriptions` and `users/{phone}.subscription` when present.
+
+These endpoints do not alter payment processing, create revenue, or settle payouts. They are reporting endpoints only.
