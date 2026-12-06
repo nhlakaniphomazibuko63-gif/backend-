@@ -1,5 +1,7 @@
 'use strict';
-require('dotenv').config();
+// Render injects Environment Variables into process.env. dotenv is only a local fallback
+// and must never overwrite values configured in Render.
+require('dotenv').config({ override: false });
 const express=require('express');
 const cors=require('cors');
 const helmet=require('helmet');
@@ -17,7 +19,7 @@ const {validateItn}=require('./src/lib/payfast');
 
 const app=express();app.set('trust proxy',1);app.disable('x-powered-by');
 app.use(helmet({crossOriginResourcePolicy:{policy:'cross-origin'}}));
-const origins=String(process.env.APP_ORIGIN||'http://localhost:5500').split(',').map(v=>v.trim()).filter(Boolean);
+const origins=String(process.env.APP_ORIGIN||'https://nt-1-mu.vercel.app').split(',').map(v=>v.trim()).filter(Boolean);
 app.use(cors({origin(origin,cb){if(!origin||origins.includes('*')||origins.includes(origin))return cb(null,true);return cb(new Error('Origin not allowed by CORS.'));},methods:['GET','POST','PUT','DELETE','OPTIONS'],allowedHeaders:['Content-Type','Authorization'],maxAge:86400}));
 app.use(express.urlencoded({extended:false,limit:'100kb'}));app.use(express.json({limit:'1mb'}));
 const authLimiter=rateLimit({windowMs:Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS||900000),max:Number(process.env.AUTH_RATE_LIMIT_MAX||12),standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Please wait and try again.'}});
@@ -42,4 +44,6 @@ app.get('/payment-cancel',(_req,res)=>res.status(200).send('<!doctype html><meta
 app.use((req,res)=>res.status(404).json({error:'Route not found',path:req.path}));
 app.use((err,_req,res,_next)=>{console.error('[NT API]',err);const status=Number(err.status)||500;res.status(status).json({error:status>=500?'Server error':err.message,code:err.code||'server_error'});});
 const port=Number(process.env.PORT||3000);
+const payfastMissing=['PAYFAST_MERCHANT_ID','PAYFAST_MERCHANT_KEY','PAYFAST_PASSPHRASE'].filter(k=>!String(process.env[k]||'').trim());
+console.log(`[NT PayFast] mode=${process.env.PAYFAST_SANDBOX !== 'false' ? 'sandbox' : 'production'}; configured=${payfastMissing.length===0}; missing=${payfastMissing.length?payfastMissing.join(','):'none'}`);
 try{initFirebase();app.listen(port,'0.0.0.0',()=>console.log(`NT Technologies API listening on ${port}`));}catch(e){console.error('Startup failed:',e.message);process.exit(1);}
