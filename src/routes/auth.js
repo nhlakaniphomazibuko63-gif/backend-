@@ -18,10 +18,13 @@ async function issueToken(phone, profile) {
   return { token, phone, name: String(profile.name || '') };
 }
 router.post('/login', asyncRoute(async (req, res) => {
-  const phone = normPhone(req.body.phone); const pin = String(req.body.pin || '');
-  if (phone.length < 8 || phone.length > 15 || !/^\d{4,12}$/.test(pin)) throw httpError(400, 'Enter a valid phone number and 4–12 digit PIN.');
-  const ref = getDb().collection('users').doc(phone); const snap = await ref.get();
-  if (!snap.exists) throw httpError(404, 'Account not found.', 'account_not_found');
+  const rawPhone = String(req.body.phone || '').replace(/\D/g, '');
+const pin = String(req.body.pin || '');
+if (rawPhone.length < 8 || rawPhone.length > 15 || !/^\d{4,12}$/.test(pin)) throw httpError(400, 'Enter a valid phone number and 4-12 digit PIN.');
+const candidates = [...new Set([normPhone(req.body.phone), rawPhone, rawPhone.startsWith('27') ? '0' + rawPhone.slice(2) : rawPhone, rawPhone.startsWith('0') ? '27' + rawPhone.slice(1) : rawPhone])];
+let snap = null; let phone = candidates[0]; let ref = null;
+for (const c of candidates) { const r = getDb().collection('users').doc(c); const s = await r.get(); if (s.exists) { snap = s; phone = c; ref = r; break; } }
+if (!snap) throw httpError(404, 'Account not found.', 'account_not_found');
   const data = snap.data() || {}; const supplied = sha256(pin);
   const valid = data.pinHash ? safeEqual(data.pinHash, supplied) : safeEqual(data.pin || '', pin);
   if (!valid) throw httpError(401, 'Incorrect phone number or PIN.', 'incorrect_pin');
