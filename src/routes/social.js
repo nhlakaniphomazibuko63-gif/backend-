@@ -4,20 +4,19 @@ const { getDb, admin } = require('../lib/firebase');
 const { httpError, normPhone, asyncRoute } = require('../lib/http');
 const router = express.Router();
 const db = () => getDb();
-async function isFriend(viewer, creator) {
-  const [a,b] = await Promise.all([
-    db().collection('users').doc(viewer).collection('contacts').doc(creator).get(),
-    db().collection('users').doc(creator).collection('contacts').doc(viewer).get()
-  ]);
-  return a.exists && b.exists;
-}
+function variants(p){const n=normPhone(p);if(!n)return [];const local=n.startsWith('27')?'0'+n.slice(2):n;return [...new Set([n,local,'+'+n])];}
+async function hasEdge(owner,col,target){const snaps=await Promise.all(variants(target).map(v=>db().collection('users').doc(owner).collection(col).doc(v).get()));return snaps.some(x=>x.exists);}
+async function isFriend(viewer, creator) {const [a,b]=await Promise.all([hasEdge(viewer,'contacts',creator),hasEdge(creator,'contacts',viewer)]);return a&&b;}
 async function canSeeReel(viewer, reel) {
-  const owner = normPhone(reel.userId || reel.userPhone);
+  const owner = normPhone(reel.userId || reel.userPhone || reel.authorId);
   const privacy = String(reel.privacy || 'public').toLowerCase();
   if (viewer === owner) return true;
   if (privacy === 'public') return true;
   if (privacy === 'private' || privacy === 'only_me' || privacy === 'only-me') return false;
-  if (privacy === 'followers' || privacy === 'followers_only') return (await db().collection('users').doc(owner).collection('followers').doc(viewer).get()).exists;
+  if (privacy === 'followers' || privacy === 'followers_only') return hasEdge(owner,'followers',viewer);
+  if (privacy === 'contacts_only') return hasEdge(owner,'contacts',viewer);
+  if (privacy === 'contacts_except') return (await hasEdge(owner,'contacts',viewer)) && !(Array.isArray(reel.excludedUserIds)?reel.excludedUserIds:[]).map(normPhone).includes(viewer);
+  if (privacy === 'friends_except') return (await isFriend(viewer,owner)) && !(Array.isArray(reel.excludedUserIds)?reel.excludedUserIds:[]).map(normPhone).includes(viewer);
   if (privacy === 'friends' || privacy === 'friends_only') return isFriend(viewer, owner);
   return false;
 }
@@ -26,14 +25,15 @@ router.get('/reels/feed', asyncRoute(async (req,res) => {
   let following = new Set();
   if (mode === 'following') {
     const snap = await db().collection('users').doc(phone).collection('following').get();
-    following = new Set(snap.docs.map(d => d.id));
-    if (!following.size) return res.json({ items:[], mode, message:'Follow people to see their videos.' });
+    following = new Set(snap.docs.map(d => normPhone(d.id)).filter(Boolean));
+    following.add(normPhone(phone)); // The creator's own posts remain visible in Following.
+    if (following.size === 1) return res.json({ items:[], mode, message:'Follow people to see their videos.', followingCount:0 });
   }
   // Fetch newest reels without a privacy composite index; filter privacy on the trusted server.
   const snap = await db().collection('reels').orderBy('createdAt','desc').limit(150).get();
   const items = [];
   for (const doc of snap.docs) {
-    const item = { id:doc.id, ...doc.data() }; const owner = normPhone(item.userId || item.userPhone);
+    const item = { id:doc.id, ...doc.data() }; const owner = normPhone(item.userId || item.userPhone || item.authorId);
     if (mode === 'following' && !following.has(owner)) continue;
     if (await canSeeReel(phone,item)) items.push(item);
   }

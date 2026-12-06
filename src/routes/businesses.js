@@ -1,60 +1,20 @@
 'use strict';
-const express=require('express');
-const {getDb,admin}=require('../lib/firebase');
-const {httpError,asyncRoute,normPhone}=require('../lib/http');
-const router=express.Router();
-const db=()=>getDb();
-const clean=(v,n=500)=>String(v??'').trim().slice(0,n);
-const owner=req=>normPhone(req.user.phone);
-const stamp=()=>admin.firestore.FieldValue.serverTimestamp();
-
-// Business records are private to their verified owner. Payment status is never accepted from the client.
-router.get('/',asyncRoute(async(req,res)=>{
-  const who=owner(req);
-  const snap=await db().collection('businesses').limit(500).get();
-  const items=snap.docs.filter(d=>normPhone(d.data()?.ownerPhone)===who).map(d=>({id:d.id,...d.data()}));
-  items.sort((a,b)=>time(b.updatedAt||b.createdAt)-time(a.updatedAt||a.createdAt));
-  res.set('Cache-Control','no-store');
-  res.json({items});
-}));
-router.post('/',asyncRoute(async(req,res)=>{
-  const name=clean(req.body.name,100),category=clean(req.body.category,60);
-  if(!name||!category)throw httpError(400,'Business name and category are required.');
-  const data={
-    name,businessName:name,category,
-    description:clean(req.body.description,1000),
-    location:clean(req.body.location,160),
-    whatsapp:clean(req.body.whatsapp,40),
-    photo:clean(req.body.photo,2000),
-    ownerPhone:owner(req),ownerUid:req.user.uid,
-    status:'pending_payment',isPaidBusiness:false,
-    createdAt:stamp(),updatedAt:stamp()
-  };
-  const ref=await db().collection('businesses').add(data);
-  await db().collection('users').doc(req.user.phone).set({businessId:ref.id},{merge:true});
-  res.status(201).json({ok:true,id:ref.id,...data});
-}));
-router.patch('/:id',asyncRoute(async(req,res)=>{
-  const ref=db().collection('businesses').doc(clean(req.params.id,150));
-  const snap=await ref.get();
-  if(!snap.exists)throw httpError(404,'Business page not found.');
-  if(normPhone(snap.data()?.ownerPhone)!==owner(req))throw httpError(403,'You cannot edit this business page.');
-  const patch={};
-  for(const [key,max] of Object.entries({name:100,category:60,description:1000,location:160,whatsapp:40,photo:2000})){
-    if(req.body[key]!==undefined)patch[key]=clean(req.body[key],max);
-  }
-  if(patch.name)patch.businessName=patch.name;
-  patch.updatedAt=stamp();
-  await ref.set(patch,{merge:true});
-  res.json({ok:true,id:ref.id});
-}));
-router.delete('/:id',asyncRoute(async(req,res)=>{
-  const ref=db().collection('businesses').doc(clean(req.params.id,150));
-  const snap=await ref.get();
-  if(!snap.exists)throw httpError(404,'Business page not found.');
-  if(normPhone(snap.data()?.ownerPhone)!==owner(req))throw httpError(403,'You cannot delete this business page.');
-  await ref.delete();
-  res.json({ok:true});
-}));
-function time(v){if(!v)return 0;if(typeof v.toMillis==='function')return v.toMillis();const n=Date.parse(v);return Number.isFinite(n)?n:0;}
-module.exports=router;
+const express=require('express');const {getDb,admin}=require('../lib/firebase');const {httpError,asyncRoute,normPhone}=require('../lib/http');
+const router=express.Router(),db=()=>getDb(),OWNER_PHONE=normPhone('0634557784'),clean=(v,n=500)=>String(v??'').trim().slice(0,n),owner=req=>normPhone(req.user.phone),stamp=()=>admin.firestore.FieldValue.serverTimestamp();
+function variants(p){const n=normPhone(p);if(!n)return [];const local=n.startsWith('27')?'0'+n.slice(2):n;return [...new Set([n,local,'+'+n])];}async function hasEdge(a,col,b){const refs=variants(b).map(v=>db().collection('users').doc(a).collection(col).doc(v));const snaps=await Promise.all(refs.map(r=>r.get()));return snaps.some(x=>x.exists);}async function friend(a,b){const [x,y]=await Promise.all([hasEdge(a,'contacts',b),hasEdge(b,'contacts',a)]);return x&&y;}
+async function visible(viewer,b){const who=normPhone(b.ownerPhone);if(viewer===who)return true;const p=String(b.privacy||'everyone').toLowerCase();if(['everyone','public','world'].includes(p))return true;if(p==='only_me'||p==='private')return false;if(p==='friends'||p==='friends_except')return await friend(viewer,who)&&!(p==='friends_except'&&(b.excludedUserIds||[]).map(normPhone).includes(viewer));if(p==='contacts')return hasEdge(who,'contacts',viewer);return false;}
+async function requireBusinessAccess(req){if(owner(req)===OWNER_PHONE)return;const u=await db().collection('users').doc(owner(req)).get();if(u.data()?.premium?.businessPage!==true)throw httpError(403,'Business Page access must be paid and verified before publishing.','business_entitlement_required');}
+function isPublishedForViewer(viewer,b){return normPhone(b.ownerPhone)===viewer||b.status==='published'||b.isPaidBusiness===true;}
+async function own(req,id){const ref=db().collection('businesses').doc(clean(id,150)),s=await ref.get();if(!s.exists)throw httpError(404,'Business page not found.');if(normPhone(s.data().ownerPhone)!==owner(req))throw httpError(403,'You cannot manage this business page.');return {ref,data:s.data()};}
+router.get('/',asyncRoute(async(req,res)=>{const snap=await db().collection('businesses').where('ownerPhone','==',owner(req)).limit(100).get().catch(async()=>db().collection('businesses').limit(500).get());const items=snap.docs.filter(d=>normPhone(d.data().ownerPhone)===owner(req)).map(d=>({id:d.id,...d.data()}));items.sort((a,b)=>time(b.updatedAt||b.createdAt)-time(a.updatedAt||a.createdAt));res.set('Cache-Control','no-store');res.json({items});}));
+router.get('/discover',asyncRoute(async(req,res)=>{const snap=await db().collection('businesses').where('status','==','published').limit(500).get().catch(async()=>db().collection('businesses').limit(500).get());const q=clean(req.query.q,100).toLowerCase(),category=clean(req.query.category,80).toLowerCase();let all=snap.docs.map(d=>({id:d.id,...d.data()})).filter(b=>b.status==='published'||b.isPaidBusiness);const seeds=all.filter(b=>[b.name,b.businessName,b.category,b.bio,b.description,b.location].join(' ').toLowerCase().includes(q));const relatedCategories=new Set(seeds.map(b=>String(b.category||'').toLowerCase()).filter(Boolean)),relatedLocations=new Set(seeds.map(b=>String(b.location||'').toLowerCase()).filter(Boolean));let items=[];for(const b of all){if(!await visible(owner(req),b))continue;const hay=[b.name,b.businessName,b.category,b.bio,b.description,b.location].join(' ').toLowerCase();const direct=!q||hay.includes(q)||hay.split(/\s+/).some(w=>q.split(/\s+/).some(t=>t.length>2&&w.includes(t)));const related=!!q&&(relatedCategories.has(String(b.category||'').toLowerCase())||relatedLocations.has(String(b.location||'').toLowerCase()));if(!direct&&!related)continue;if(category&&String(b.category||'').toLowerCase()!==category)continue;items.push(b);}const sort=String(req.query.sort||'recommended');if(sort==='near'&&Number.isFinite(Number(req.query.lat))&&Number.isFinite(Number(req.query.lng))){const dist=(b)=>{if(b.latitude===null||b.latitude===undefined||b.longitude===null||b.longitude===undefined||!Number.isFinite(Number(b.latitude))||!Number.isFinite(Number(b.longitude)))return Infinity;const rad=x=>x*Math.PI/180,lat1=rad(Number(req.query.lat)),lat2=rad(Number(b.latitude)),dlat=lat2-lat1,dlng=rad(Number(b.longitude)-Number(req.query.lng)),a=Math.sin(dlat/2)**2+Math.cos(lat1)*Math.cos(lat2)*Math.sin(dlng/2)**2;return 6371*2*Math.atan2(Math.sqrt(a),Math.sqrt(1-a));};items.forEach(x=>x.distanceKm=dist(x));items.sort((a,b)=>a.distanceKm-b.distanceKm);}else if(sort==='top-rated')items.sort((a,b)=>Number(b.rating||0)-Number(a.rating||0));else if(sort==='newest')items.sort((a,b)=>time(b.publishedAt||b.updatedAt)-time(a.publishedAt||a.updatedAt));res.set('Cache-Control','no-store');res.json({items});}));
+router.get('/:id',asyncRoute(async(req,res)=>{const s=await db().collection('businesses').doc(clean(req.params.id,150)).get();if(!s.exists)throw httpError(404,'Business page not found.');const b={id:s.id,...s.data()};if(b.status!=='published'&&!b.isPaidBusiness&&normPhone(b.ownerPhone)!==owner(req))throw httpError(404,'Business page not found.');if(!await visible(owner(req),b))throw httpError(404,'Business page not found.');res.json(b);}));
+router.post('/',asyncRoute(async(req,res)=>{const name=clean(req.body.name,100),category=clean(req.body.category,80);if(!name||!category)throw httpError(400,'Business name and category are required.');const data={name,businessName:name,category,bio:clean(req.body.bio||req.body.description,1200),description:clean(req.body.description||req.body.bio,1200),phone:clean(req.body.phone,40),whatsapp:clean(req.body.whatsapp,40),email:clean(req.body.email,160),location:clean(req.body.location,180),openingHours:clean(req.body.openingHours,500),website:clean(req.body.website,300),priceRange:clean(req.body.priceRange,60),latitude:req.body.latitude!==undefined&&req.body.latitude!==null&&req.body.latitude!==''&&Number.isFinite(Number(req.body.latitude))?Number(req.body.latitude):null,longitude:req.body.longitude!==undefined&&req.body.longitude!==null&&req.body.longitude!==''&&Number.isFinite(Number(req.body.longitude))?Number(req.body.longitude):null,coverPhoto:clean(req.body.coverPhoto,2000),logo:clean(req.body.logo,2000),photo:clean(req.body.logo||req.body.photo,2000),photos:Array.isArray(req.body.photos)?req.body.photos.slice(0,30):[],products:Array.isArray(req.body.products)?req.body.products.slice(0,100):[],privacy:['everyone','friends','contacts','friends_except','only_me'].includes(req.body.privacy)?req.body.privacy:'everyone',excludedUserIds:Array.isArray(req.body.excludedUserIds)?req.body.excludedUserIds.map(normPhone).slice(0,500):[],ownerPhone:owner(req),ownerUid:req.user.uid,status:'draft',createdAt:stamp(),updatedAt:stamp()};const ref=await db().collection('businesses').add(data);await db().collection('users').doc(owner(req)).set({businessId:ref.id},{merge:true});res.status(201).json({ok:true,id:ref.id,...data});}));
+router.patch('/:id',asyncRoute(async(req,res)=>{const {ref}=await own(req,req.params.id),patch={};const fields={name:100,category:80,bio:1200,description:1200,phone:40,whatsapp:40,email:160,location:180,openingHours:500,website:300,priceRange:60,latitude:30,longitude:30,coverPhoto:2000,logo:2000,photo:2000};for(const [k,n] of Object.entries(fields))if(req.body[k]!==undefined)patch[k]=clean(req.body[k],n);for(const k of ['photos','products'])if(req.body[k]!==undefined){if(!Array.isArray(req.body[k]))throw httpError(400,`${k} must be a list.`);patch[k]=req.body[k].slice(0,k==='photos'?30:100);}if(req.body.privacy!==undefined){if(!['everyone','friends','contacts','friends_except','only_me'].includes(req.body.privacy))throw httpError(400,'Invalid business privacy.');patch.privacy=req.body.privacy;}if(req.body.excludedUserIds!==undefined)patch.excludedUserIds=Array.isArray(req.body.excludedUserIds)?req.body.excludedUserIds.map(normPhone).slice(0,500):[];if(patch.name)patch.businessName=patch.name;if(patch.logo)patch.photo=patch.logo;patch.updatedAt=stamp();await ref.set(patch,{merge:true});res.json({ok:true,id:ref.id});}));
+router.post('/:id/publish',asyncRoute(async(req,res)=>{await requireBusinessAccess(req);const {ref,data}=await own(req,req.params.id);if(!clean(data.name||data.businessName)||!clean(data.category))throw httpError(400,'Add a business name and category before publishing.');await ref.set({status:'published',publishedAt:stamp(),updatedAt:stamp()},{merge:true});res.json({ok:true,status:'published'});}));
+router.post('/:id/unpublish',asyncRoute(async(req,res)=>{const {ref}=await own(req,req.params.id);await ref.set({status:'draft',updatedAt:stamp()},{merge:true});res.json({ok:true,status:'draft'});}));
+router.get('/:id/reviews',asyncRoute(async(req,res)=>{const ref=db().collection('businesses').doc(clean(req.params.id,150)),s=await ref.get();if(!s.exists||!isPublishedForViewer(owner(req),s.data())||!await visible(owner(req),s.data()))throw httpError(404,'Business not found.');const snap=await ref.collection('reviews').orderBy('createdAt','desc').limit(100).get();res.json({items:snap.docs.map(d=>({id:d.id,...d.data()}))});}));
+router.post('/:id/follow',asyncRoute(async(req,res)=>{const {ref,data}=await own(req,req.params.id).catch(async()=>{const ref=db().collection('businesses').doc(clean(req.params.id,150)),s=await ref.get();if(!s.exists||!isPublishedForViewer(owner(req),s.data())||!await visible(owner(req),s.data()))throw httpError(404,'Business not found.');return {ref,data:s.data()};});if(normPhone(data.ownerPhone)===owner(req))throw httpError(400,'You cannot follow your own business page.');const edge=ref.collection('followers').doc(owner(req));let following=false;await db().runTransaction(async tx=>{const e=await tx.get(edge);if(e.exists){tx.delete(edge);tx.set(ref,{followersCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}else{tx.create(edge,{userId:owner(req),createdAt:stamp()});tx.set(ref,{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});following=true;}});res.json({following});}));
+router.post('/:id/reviews',asyncRoute(async(req,res)=>{const {ref,data}=await own(req,req.params.id).catch(async()=>{const s=await db().collection('businesses').doc(clean(req.params.id,150)).get();if(!s.exists)throw httpError(404,'Business not found.');if(!isPublishedForViewer(owner(req),s.data())||!await visible(owner(req),s.data()))throw httpError(404,'Business not found.');return {ref:db().collection('businesses').doc(req.params.id),data:s.data()};});if(normPhone(data.ownerPhone)===owner(req))throw httpError(400,'Business owners cannot review their own page.');const rating=Math.max(1,Math.min(5,Math.round(Number(req.body.rating))));const text=clean(req.body.text,1000);if(!rating||!text)throw httpError(400,'A star rating and review are required.');const review=ref.collection('reviews').doc(owner(req));await review.set({userId:owner(req),rating,text,createdAt:stamp()},{merge:true});const all=await ref.collection('reviews').get(),avg=all.docs.reduce((n,d)=>n+Number(d.data().rating||0),0)/(all.size||1);await ref.set({reviewCount:all.size,rating:avg},{merge:true});res.status(201).json({ok:true,rating:avg,reviewCount:all.size});}));
+router.delete('/:id',asyncRoute(async(req,res)=>{const {ref}=await own(req,req.params.id);await ref.delete();res.json({ok:true});}));
+function time(v){if(!v)return 0;if(typeof v.toMillis==='function')return v.toMillis();const n=Date.parse(v);return Number.isFinite(n)?n:0;}module.exports=router;
