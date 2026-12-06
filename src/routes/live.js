@@ -1,6 +1,6 @@
 'use strict';
 const express=require('express');
-const {AccessToken}=require('@livekit/server-sdk');
+const {AccessToken}=require('livekit-server-sdk');
 const {getDb,admin}=require('../lib/firebase');
 const {httpError,asyncRoute,normPhone}=require('../lib/http');
 const router=express.Router();const db=()=>getDb();
