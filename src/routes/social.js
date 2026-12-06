@@ -54,8 +54,9 @@ async function toggleSubcollection(req,res,kind,countField) {
   const initial = await reelRef.get(); if(!initial.exists) throw httpError(404,'Reel not found.');
   if(!await canSeeReel(req.user.phone,initial.data())) throw httpError(403,'You cannot interact with this Reel.');
   await db().runTransaction(async tx=>{const [r,e]=await Promise.all([tx.get(reelRef),tx.get(edge)]);if(!r.exists)throw httpError(404,'Reel not found.');
-    if(e.exists){tx.delete(edge);tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(-1)},{merge:true});}
-    else{tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;}
+    const userEdge=db().collection('users').doc(req.user.phone).collection(kind==='likes'?'likedReels':'savedReels').doc(reelId);
+    if(e.exists){tx.delete(edge);tx.delete(userEdge);tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(-1)},{merge:true});}
+    else{tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(userEdge,{reelId, [kind==='likes'?'likedAt':'savedAt']:admin.firestore.FieldValue.serverTimestamp()});tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;}
   }); res.json({active});
 }
 router.post('/reels/:reelId/like',asyncRoute((req,res)=>toggleSubcollection(req,res,'likes','likesCount')));
