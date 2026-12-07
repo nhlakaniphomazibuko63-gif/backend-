@@ -35,6 +35,7 @@ router.get('/reels/feed', asyncRoute(async (req,res) => {
   for (const doc of snap.docs) {
     const item = { id:doc.id, ...doc.data() }; const owner = normPhone(item.userId || item.userPhone || item.authorId);
     if (mode === 'following' && !following.has(owner)) continue;
+    if (item.hidden === true || item.deleted === true) continue;
     if (await canSeeReel(phone,item)) items.push(item);
   }
   res.json({ items, mode });
@@ -59,8 +60,46 @@ async function toggleSubcollection(req,res,kind,countField) {
     else{tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(userEdge,{reelId, [kind==='likes'?'likedAt':'savedAt']:admin.firestore.FieldValue.serverTimestamp()});tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;}
   }); res.json({active});
 }
+router.post('/reels/:reelId/view',asyncRoute(async(req,res)=>{
+ const reelId=String(req.params.reelId||''),viewer=req.user.phone,ref=db().collection('reels').doc(reelId),edge=ref.collection('views').doc(viewer),watchSeconds=Math.min(3600,Math.max(0,Number(req.body.watchSeconds)||0)),source=String(req.body.source||'feed').slice(0,30);
+ const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(viewer,snap.data()))throw httpError(403,'You cannot view this Reel.');
+ let counted=false;await db().runTransaction(async tx=>{const [r,v]=await Promise.all([tx.get(ref),tx.get(edge)]);if(!r.exists)throw httpError(404,'Reel not found.');const patch={watchTimeSeconds:admin.firestore.FieldValue.increment(watchSeconds)};if(!v.exists){tx.create(edge,{userPhone:viewer,source,watchSeconds,createdAt:admin.firestore.FieldValue.serverTimestamp()});patch.viewsCount=admin.firestore.FieldValue.increment(1);counted=true;}else tx.set(edge,{source,watchSeconds,updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});tx.set(ref,patch,{merge:true});});
+ await db().collection('users').doc(viewer).collection('reelInteractions').add({kind:'view',reelId,watchSeconds,source,createdAt:admin.firestore.FieldValue.serverTimestamp()}).catch(()=>{});
+ res.json({ok:true,counted});
+}));
+router.post('/reels/:reelId/reaction',asyncRoute(async(req,res)=>{
+ const reelId=String(req.params.reelId||''),viewer=req.user.phone,type=String(req.body.type||''),emoji=String(req.body.emoji||'').slice(0,8);
+ if(!['love','laugh','wow','sad','angry','fire','like','clap'].includes(type)||!emoji)throw httpError(400,'Unsupported Reel reaction.');
+ const ref=db().collection('reels').doc(reelId),edge=ref.collection('reactions').doc(viewer),snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(viewer,snap.data()))throw httpError(403,'You cannot react to this Reel.');
+ let active=false;await db().runTransaction(async tx=>{const [r,e]=await Promise.all([tx.get(ref),tx.get(edge)]);if(!r.exists)throw httpError(404,'Reel not found.');if(e.exists&&e.data().type===type){tx.delete(edge);tx.set(ref,{reactionsCount:admin.firestore.FieldValue.increment(-1)},{merge:true});active=false;}else{if(!e.exists)tx.set(ref,{reactionsCount:admin.firestore.FieldValue.increment(1)},{merge:true});tx.set(edge,{userPhone:viewer,type,emoji,createdAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});active=true;}});
+ res.json({ok:true,active});
+}));
 router.post('/reels/:reelId/like',asyncRoute((req,res)=>toggleSubcollection(req,res,'likes','likesCount')));
 router.post('/reels/:reelId/save',asyncRoute((req,res)=>toggleSubcollection(req,res,'saves','savesCount')));
+router.patch('/reels/:reelId/hide',asyncRoute(async(req,res)=>{
+ const ref=db().collection('reels').doc(String(req.params.reelId||'')),snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');
+ const owner=normPhone(snap.data().userId||snap.data().userPhone);if(owner!==req.user.phone)throw httpError(403,'Only the owner can hide or unhide this post.');
+ const hidden=req.body.hidden===true;await ref.update({hidden,updatedAt:admin.firestore.FieldValue.serverTimestamp()});res.json({ok:true,hidden});
+}));
+router.post('/reels/:reelId/interaction',asyncRoute(async(req,res)=>{
+ const reelId=String(req.params.reelId||''),user=req.user.phone,kind=String(req.body.kind||'').slice(0,40),allowed=['copy','not_interested','report','like','unlike','save','unsave','profile_viewer_like','watch','share'];
+ if(!allowed.includes(kind))throw httpError(400,'Unsupported interaction type.');
+ const ref=db().collection('reels').doc(reelId),snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(user,snap.data()))throw httpError(403,'You cannot interact with this Reel.');
+ await db().collection('users').doc(user).collection('reelInteractions').add({kind,reelId,extra:req.body.extra&&typeof req.body.extra==='object'?req.body.extra:{},createdAt:admin.firestore.FieldValue.serverTimestamp()});
+ res.status(201).json({ok:true});
+}));
+router.post('/reels/:reelId/action',asyncRoute(async(req,res)=>{
+ const reelId=String(req.params.reelId||''),user=req.user.phone,action=String(req.body.action||''),target=normPhone(req.body.targetPhone||'');
+ const ref=db().collection('reels').doc(reelId),snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(user,snap.data()))throw httpError(403,'You cannot act on this Reel.');
+ if(action==='not_interested')await db().collection('users').doc(user).collection('notInterestedReels').doc(reelId).set({reelId,createdAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
+ else if(action==='report')await db().collection('reelReports').doc(`${reelId}_${user}`).set({reelId,creatorPhone:normPhone(snap.data().userId||snap.data().userPhone),reportedBy:user,reason:String(req.body.reason||'Reel report').slice(0,300),createdAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
+ else if(action==='block'){
+  const creator=normPhone(snap.data().userId||snap.data().userPhone);if(!creator||creator===user)throw httpError(400,'You cannot block this account.');
+  await db().collection('users').doc(user).set({blockedContacts:{[creator]:true}},{merge:true});
+  await db().collection('users').doc(user).collection('blockedUsers').doc(creator).set({phone:creator,createdAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
+ }else throw httpError(400,'Unsupported Reel action.');
+ res.json({ok:true,action});
+}));
 router.post('/reels/:reelId/share',asyncRoute(async(req,res)=>{const ref=db().collection('reels').doc(req.params.reelId);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(req.user.phone,snap.data()))throw httpError(403,'You cannot share this Reel.');await ref.collection('shares').add({phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp(),channel:String(req.body.channel||'link').slice(0,30)});await ref.update({sharesCount:admin.firestore.FieldValue.increment(1)});res.json({ok:true});}));
 router.get('/reels/:reelId/comments',asyncRoute(async(req,res)=>{const ref=db().collection('reels').doc(req.params.reelId);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(req.user.phone,snap.data()))throw httpError(403,'You cannot view comments.');const comments=await ref.collection('comments').orderBy('createdAt','asc').limit(300).get();res.json({items:comments.docs.map(d=>({id:d.id,...d.data()}))});}));
 router.post('/reels/:reelId/comments',asyncRoute(async(req,res)=>{const text=String(req.body.text||'').trim().slice(0,2000);if(!text)throw httpError(400,'Comment cannot be empty.');const ref=db().collection('reels').doc(req.params.reelId);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(req.user.phone,snap.data()))throw httpError(403,'You cannot comment on this Reel.');const user=await db().collection('users').doc(req.user.phone).get();const comment={text,phone:req.user.phone,userId:req.user.phone,name:String(user.data()?.name||req.user.phone),createdAt:admin.firestore.FieldValue.serverTimestamp()};const commentRef=await ref.collection('comments').add(comment);await ref.update({commentsCount:admin.firestore.FieldValue.increment(1)});res.status(201).json({id:commentRef.id,...comment,createdAt:new Date().toISOString()});}));
