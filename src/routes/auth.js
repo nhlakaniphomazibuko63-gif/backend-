@@ -20,8 +20,14 @@ async function issueToken(phone, profile) {
 router.post('/login', asyncRoute(async (req, res) => {
   const phone = normPhone(req.body.phone); const pin = String(req.body.pin || '');
   if (phone.length < 8 || phone.length > 15 || !/^\d{4,12}$/.test(pin)) throw httpError(400, 'Enter a valid phone number and 4–12 digit PIN.');
-  let ref = getDb().collection('users').doc(phone); let snap = await ref.get(); if (!snap.exists && phone.startsWith('27')) { const oldPhone = '0' + phone.slice(2); const snap2 = await getDb().collection('users').doc(oldPhone).get(); if (snap2.exists) { snap = snap2; ref = getDb().collection('users').doc(oldPhone); } }
-  if (!snap.exists) throw httpError(404, 'Account not found.', 'account_not_found');
+ let ref = getDb().collection('users').doc(phone);
+let snap = await ref.get();
+if (!snap.exists && phone.startsWith('27')) {
+  const oldPhone = '0' + phone.slice(2);
+  const oldRef = getDb().collection('users').doc(oldPhone);
+  const oldSnap = await oldRef.get();
+  if (oldSnap.exists) { ref = oldRef; snap = oldSnap; }
+}
   const data = snap.data() || {}; const supplied = sha256(pin);
   const valid = data.pinHash ? safeEqual(data.pinHash, supplied) : safeEqual(data.pin || '', pin);
   if (!valid) throw httpError(401, 'Incorrect phone number or PIN.', 'incorrect_pin');
@@ -44,7 +50,7 @@ router.post('/signup', asyncRoute(async (req, res) => {
 router.post('/forgot-pin', asyncRoute(async (req, res) => {
   const phone = normPhone(req.body.phone); const recoveryCode = String(req.body.recoveryCode || '').toUpperCase().replace(/[^A-Z0-9]/g,''); const newPin = String(req.body.newPin || '');
   if (phone.length < 8 || recoveryCode.length !== 8 || !/^\d{4,12}$/.test(newPin)) throw httpError(400, 'Enter phone, 8-character recovery code and a valid new PIN.');
-  const ref = getDb().collection('users').doc(phone); const snap = await ref.get(); if (!snap.exists) throw httpError(404, 'Account not found.');
+  let ref = getDb().collection('users').doc(phone); let snap = await ref.get(); if (!snap.exists && phone.startsWith('27')) { const oldPhone = '0' + phone.slice(2); const oldRef = getDb().collection('users').doc(oldPhone); const oldSnap = await oldRef.get(); if (oldSnap.exists) { ref = oldRef; snap = oldSnap; } } if (!snap.exists) throw httpError(404, 'Account not found.');
   const data = snap.data() || {}; if (!data.recoveryCodeHash || !safeEqual(data.recoveryCodeHash, sha256(recoveryCode))) throw httpError(403, 'Incorrect or unavailable recovery code.');
   await ref.update({ pinHash: sha256(newPin), recoveryCodeHash: admin.firestore.FieldValue.delete(), pinUpdatedAt: new Date().toISOString() });
   res.json({ ok: true, message: 'PIN updated. Sign in with your new PIN.' });
