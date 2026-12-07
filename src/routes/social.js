@@ -49,6 +49,60 @@ router.put('/follows/:targetPhone', asyncRoute(async (req,res) => {
     else{tx.create(mine,{phone:target,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(theirs,{phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(db().collection('users').doc(phone),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});tx.set(db().collection('users').doc(target),{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});following=true;}
   }); res.json({following});
 }));
+
+// Authenticated profile social graph endpoints. The caller may follow/unfollow only
+// through their own verified identity; list endpoints return minimal public profile data.
+async function findUserDoc(id){
+  for(const v of variants(id)){const snap=await db().collection('users').doc(v).get();if(snap.exists)return snap;}
+  return null;
+}
+async function listPeople(req,res,kind){
+  const target=normPhone(req.params.id);if(!target)throw httpError(400,'Invalid user ID.');
+  const targetSnap=await findUserDoc(target);if(!targetSnap)throw httpError(404,'User not found.');
+  const edgeSnap=await targetSnap.ref.collection(kind).limit(500).get();
+  const me=req.user.phone;const items=[];
+  for(const edge of edgeSnap.docs){
+    const person=normPhone(edge.id||edge.data()?.phone);if(!person)continue;
+    const personSnap=await findUserDoc(person);const u=personSnap?.data()||{};
+    const [isFollowing,isFollowBack]=await Promise.all([
+      hasEdge(me,'following',person),hasEdge(person,'following',me)
+    ]);
+    items.push({id:person,phone:person,name:String(u.name||u.displayName||u.username||person),username:String(u.username||u.userName||''),profilePicture:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),photo:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),isFollowing,isFollowBack});
+  }
+  res.set('Cache-Control','no-store');res.json({items,count:items.length});
+}
+router.get('/users/:id/followers',asyncRoute((req,res)=>listPeople(req,res,'followers')));
+router.get('/users/:id/following',asyncRoute((req,res)=>listPeople(req,res,'following')));
+async function setFollow(req,res,following){
+  const me=req.user.phone,target=normPhone(req.params.id);if(!target||target===me)throw httpError(400,'Invalid account.');
+  const targetSnap=await findUserDoc(target);if(!targetSnap)throw httpError(404,'Account not found.');
+  const mine=db().collection('users').doc(me).collection('following').doc(target),theirs=targetSnap.ref.collection('followers').doc(me);
+  await db().runTransaction(async tx=>{
+    const [edge,reverse]=await Promise.all([tx.get(mine),tx.get(theirs)]);
+    if(following){if(!edge.exists)tx.set(mine,{phone:target,createdAt:admin.firestore.FieldValue.serverTimestamp()});if(!reverse.exists)tx.set(theirs,{phone:me,createdAt:admin.firestore.FieldValue.serverTimestamp()});if(!edge.exists)tx.set(db().collection('users').doc(me),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});if(!reverse.exists)tx.set(targetSnap.ref,{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});}
+    else{if(edge.exists)tx.delete(mine);if(reverse.exists)tx.delete(theirs);if(edge.exists)tx.set(db().collection('users').doc(me),{followingCount:admin.firestore.FieldValue.increment(-1)},{merge:true});if(reverse.exists)tx.set(targetSnap.ref,{followersCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}
+  });res.json({ok:true,following});
+}
+router.post('/users/:id/follow',asyncRoute((req,res)=>setFollow(req,res,true)));
+router.post('/users/:id/unfollow',asyncRoute((req,res)=>setFollow(req,res,false)));
+router.get('/users/:id/received-likes',asyncRoute(async(req,res)=>{
+  const owner=normPhone(req.params.id);if(!owner||owner!==req.user.phone)throw httpError(403,'You can view received likes only for your own account.');
+  const snap=await db().collection('reels').get();
+  const posts=snap.docs.filter(d=>{const x=d.data()||{};return normPhone(x.userId||x.userPhone||x.authorId||x.ownerPhone)===owner&&!x.deleted;});
+  const out=[];let total=0;
+  for(let i=0;i<posts.length;i+=12){
+    const batch=await Promise.all(posts.slice(i,i+12).map(async post=>{
+      const x=post.data()||{},likes=await post.ref.collection('likes').limit(1000).get();
+      const count=Math.max(likes.size,Number(x.likesCount??x.likes??(Array.isArray(x.likedBy)?x.likedBy.length:0))||0);
+      const likerIds=[...new Set(likes.docs.map(edge=>{const e=edge.data()||{};return normPhone(e.phone||e.userPhone||e.userId||edge.id);}).filter(Boolean))];
+      const likers=await Promise.all(likerIds.map(async who=>{const us=await findUserDoc(who),u=us?.data()||{};return {id:who,name:String(u.name||u.displayName||u.username||who),profilePicture:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),photo:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),likedAt:null};}));
+      return {id:post.id,postId:post.id,thumbnail:String(x.thumbnail||x.thumbnailUrl||x.coverUrl||x.media||x.mediaUrl||x.videoUrl||x.imageUrl||''),text:String(x.text||x.caption||x.title||''),createdAt:x.createdAt?.toDate?.().toISOString?.()||null,likeCount:count,likers};
+    }));
+    for(const row of batch){total+=row.likeCount;out.push(row);}
+  }
+  out.sort((a,b)=>Date.parse(b.createdAt||0)-Date.parse(a.createdAt||0));
+  res.set('Cache-Control','no-store');res.json({totalLikes:total,total,posts:out});
+}));
 async function toggleSubcollection(req,res,kind,countField) {
   const reelId=String(req.params.reelId||''); if(!reelId) throw httpError(400,'Reel ID required.');
   const reelRef=db().collection('reels').doc(reelId); const edge=reelRef.collection(kind).doc(req.user.phone); let active=false;

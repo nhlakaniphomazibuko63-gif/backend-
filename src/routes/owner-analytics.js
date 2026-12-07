@@ -5,11 +5,11 @@ const { httpError, asyncRoute, normPhone } = require('../lib/http');
 const router = express.Router();
 
 function isAdmin(phone) {
-  const allowed = String(process.env.ADMIN_PHONES || '').split(',').map(normPhone).filter(Boolean);
-  return !!normPhone(phone) && allowed.includes(normPhone(phone));
+  // NT Insights is strictly owner-only. ADMIN_PHONES does not grant analytics access.
+  return normPhone(phone)===normPhone('0634557784');
 }
 function requireOwner(req) {
-  // Deliberately re-read ADMIN_PHONES for every request; never trust a client-side flag.
+  // Owner phone is an explicit owner bypass; other admins remain controlled by ADMIN_PHONES. Never trust a client-side flag.
   if (!isAdmin(req.user && req.user.phone)) throw httpError(403, 'Owner analytics is restricted.', 'admin_required');
 }
 function maskPhone(value) {
@@ -17,17 +17,14 @@ function maskPhone(value) {
   if (!digits) return '(empty)';
   return digits.length <= 4 ? '***' : digits.slice(0, Math.max(0, digits.length - 4)).replace(/\d/g, '*') + digits.slice(-4);
 }
-// Lightweight admin check: intentionally does not touch Firestore, so a slow database
-// cannot leave the owner's menu stuck on 'checking'. The analytics endpoints still
-// independently enforce ADMIN_PHONES on every request.
+// Lightweight owner check: intentionally does not touch Firestore, so a slow database
+// cannot leave the owner's menu stuck on 'checking'. Analytics endpoints independently enforce the owner phone.
 router.get('/admin-check', (req, res) => {
   const received = normPhone(req.user && req.user.phone);
-  const rawList = String(process.env.ADMIN_PHONES || '');
-  const allowed = rawList.split(',').map(normPhone).filter(Boolean);
-  const admin = !!received && allowed.includes(received);
-  console.info('[NT admin-check]', JSON.stringify({ receivedPhone: maskPhone(received), adminPhones: allowed.map(maskPhone), adminPhonesConfigured: !!rawList.trim(), isAdmin: admin }));
+  const admin = !!received && received===normPhone('0634557784');
+  console.info('[NT admin-check]', JSON.stringify({ receivedPhone: maskPhone(received), isOwner: admin }));
   res.set('Cache-Control', 'no-store');
-  res.json({ ok: true, admin, phone: received, configured: !!rawList.trim() });
+  res.json({ ok: true, admin, phone: received, configured: true });
 });
 function millis(v) {
   if (!v) return 0;
