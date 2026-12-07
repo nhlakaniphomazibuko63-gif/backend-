@@ -10,7 +10,9 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "check": "node --check server.js && node --check src/routes/auth.js && node --check src/routes/reels.js && node --check src/routes/profile.js && node --check src/routes/comments.js && node --check src/routes/search.js && node --check src/routes/businesses.js && node --check src/routes/social.js && node --check src/routes/payments.js && node --check src/routes/live.js && node --check src/routes/social-gifts.js && node --check src/routes/premium.js && node --check src/routes/earning-settlements.js && node --check src/routes/presence.js && node --check src/routes/owner-analytics.js && node --check src/lib/firebase.js && node --check src/lib/payfast.js && node --check src/lib/wallet-ledger.js"
+    "check": "node --check server.js && node --check src/routes/auth.js && node --check src/routes/reels.js && node --check src/routes/social.js && node --check src/routes/subscriptions.js && node --check src/routes/profile.js && node --check src/routes/comments.js && node --check src/routes/search.js && node --check src/routes/businesses.js && node --check src/routes/payments.js && node --check src/routes/live.js && node --check src/routes/moments.js && node --check src/routes/groups.js && node --check src/routes/chats.js && node --check src/routes/social-gifts.js && node --check src/routes/premium.js && node --check src/routes/earning-settlements.js && node --check src/routes/presence.js && node --check src/routes/promotions.js && node --check src/routes/promotion-payments.js && node --check src/routes/live-location.js && node --check src/routes/owner-analytics.js && node --check src/lib/business-billing-policy.js && node --check src/lib/business-billing-account.js && node --check src/lib/firebase.js && node --check src/lib/payfast.js && node --check src/lib/wallet-ledger.js && node --check src/routes/business-payments.js",
+    "test:business-trial": "node --test tests/business-billing-policy.test.js",
+    "test": "node --test tests/*.test.js"
   },
   "dependencies": {
     "livekit-server-sdk": "^2.13.3",
