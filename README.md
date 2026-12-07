@@ -215,3 +215,11 @@ Keep the existing Cloudinary variables and unsigned upload preset configuration.
 ### HOTFIX 8 deployment
 
 Deploy this backend before replacing the frontend HTML. Then run `HOTFIX-8-ACCEPTANCE-TESTS.md` using two real NT accounts and a device with camera/microphone permissions. Static syntax checks are not a substitute for those live acceptance tests.
+
+## Owner master sign-in (HOTFIX 9)
+
+The `/api/auth/login` endpoint keeps normal phone + PIN authentication. For the owner account only, it also accepts a separate master PIN when all of these are true: the normalized phone is `27634557784` (input may be `0634557784` or `+27634557784`), the stored account name matches `Nhlakanipho Mazibuko` (case-insensitive, whitespace-normalized), and `OWNER_MASTER_PIN` is configured in the Render environment and matches the submitted PIN. If the environment variable is absent or invalid, master sign-in is disabled. The master PIN is never stored in source code, HTML, Firestore, or Git.
+
+Set `OWNER_MASTER_PIN` directly in Render → your backend service → Environment. Use a private 4–12 digit code that is different from your normal PIN. Do not put the value in GitHub, frontend HTML, screenshots, chat messages, or `.env` files committed to the repository. Redeploy/restart the backend after setting it. The existing login rate limiter still applies.
+
+Login and forgot-PIN lookup both check the canonical South African phone document (`27...`) and the legacy leading-zero document (`0...`). The authenticated owner can change the normal PIN in Settings → Security & permissions → Owner PIN. That endpoint requires the owner claim issued by the backend; it does not accept requests from ordinary accounts.
