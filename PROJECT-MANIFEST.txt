@@ -1,0 +1,73 @@
+NT TECHNOLOGIES — COMPLETE MERGED PROJECT MANIFEST
+
+One active frontend: index.html
+Live Location frontend: live-location.js
+Complete backend: backend/
+Existing Business Page: one screen after Calls; no duplicate.
+Business Page pricing: 30-day R0 one-time trial; R199 once unlock; R99 rent every 30 days; separate R50 / R100 / R200 Boost for 24 hours.
+Trial enforcement: server-only businessBillingAccounts/{normalizedPhone}; trial does not restart after deleting/recreating the Business Page.
+Owner account: receives the same one-time trial; no Business Page unlock or rent exemption.
+PayFast: existing merchant environment only; no merchant/payment recipient changes.
+Firestore rules: unchanged; server-only businessBillingAccounts is denied to clients by existing catch-all deny.
+Continuous Live Location: included from the preceding merged project.
+Phase 3 Reels/Stories: MISSING — not invented or substituted.
+Deployment: NOT DEPLOYED. No Render environment or merchant settings changed.
+
+Files included: 57
+BUSINESS-FREE-TRIAL-CHANGES.md
+BUSINESS-FREE-TRIAL-TEST-CHECKLIST.md
+BUSINESS-PAGE-BILLING-CHANGES.md
+BUSINESS-PAGE-BILLING-TEST-CHECKLIST.md
+DEPLOYMENT-GUIDE-NO-DEPLOY.md
+LIVE-LOCATION-HOTFIX-CHANGES.md
+LIVE-LOCATION-TEST-CHECKLIST.md
+MERGE-NOTES.md
+README.md
+RENT-EXPIRY-ENFORCEMENT-AUDIT.md
+backend/HOTFIX-10-ACCEPTANCE-TESTS.md
+backend/HOTFIX-10-CHANGES.md
+backend/HOTFIX-10-FINAL-STATUS.txt
+backend/HOTFIX-11-CHANGES.md
+backend/HOTFIX-11-LIVE-TESTS.md
+backend/HOTFIX-5-ACCEPTANCE-TESTS.md
+backend/HOTFIX-7-ACCEPTANCE-TESTS.md
+backend/HOTFIX-8-ACCEPTANCE-TESTS.md
+backend/OWNER-LOGIN-ACCEPTANCE-TESTS.md
+backend/README.md
+backend/firestore.rules
+backend/package-lock.json
+backend/package.json
+backend/patch.py
+backend/render.yaml
+backend/server.js
+backend/src/lib/auth.js
+backend/src/lib/business-billing-account.js
+backend/src/lib/business-billing-policy.js
+backend/src/lib/firebase.js
+backend/src/lib/http.js
+backend/src/lib/payfast.js
+backend/src/lib/wallet-ledger.js
+backend/src/routes/auth.js
+backend/src/routes/business-payments.js
+backend/src/routes/businesses.js
+backend/src/routes/comments.js
+backend/src/routes/earning-settlements.js
+backend/src/routes/groups.js
+backend/src/routes/live-location.js
+backend/src/routes/live.js
+backend/src/routes/moments.js
+backend/src/routes/owner-analytics.js
+backend/src/routes/payments.js
+backend/src/routes/premium.js
+backend/src/routes/presence.js
+backend/src/routes/profile.js
+backend/src/routes/promotion-payments.js
+backend/src/routes/promotions.js
+backend/src/routes/reels.js
+backend/src/routes/search.js
+backend/src/routes/social-gifts.js
+backend/src/routes/social.js
+backend/tests/business-billing-policy.test.js
+index.html
+live-location.js
+PROJECT-MANIFEST.txt
