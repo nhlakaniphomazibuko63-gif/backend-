@@ -294,3 +294,8 @@ New Business Page creation starts one server-timestamped 30-day trial. The share
 
 
 Run `npm run test:business-trial` to run the 10 isolated tests for trial windows, expiry, rent priority, Boost separation, and anti-repeat trial behavior.
+
+
+## Hotfix 15
+
+Hotfix 15 adds authenticated LiveKit one-to-one calling, Firestore-backed call scheduling and favorites, FCM push registration, missed-call processing, permanent Hide Live webhook handling, subscription renew/cancel/status routes, backend-backed resumable offline downloads, and Live heartbeat expiry. Read `HOTFIX-15-REALTIME-CALLS-HIDE-LIVE-OFFLINE.md` before deploying; it documents required Render environment variables and the frontend service-worker asset.

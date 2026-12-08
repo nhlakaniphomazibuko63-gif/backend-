@@ -31,14 +31,26 @@ const promotionPaymentRoutes=require('./src/routes/promotion-payments');
 const liveLocationRoutes=require('./src/routes/live-location');
 const businessPaymentModule=require('./src/routes/business-payments');
 const subscriptionModule=require('./src/routes/subscriptions');
+const callsModule=require('./src/routes/calls');
+const offlineRoutes=require('./src/routes/offline');
+const premiumModule=require('./src/routes/premium');
 
 const app=express();app.set('trust proxy',1);app.disable('x-powered-by');
 app.use(helmet({crossOriginResourcePolicy:{policy:'cross-origin'}}));
-const origins=String(process.env.APP_ORIGIN||'https://nt-1-mu.vercel.app').split(',').map(v=>v.trim()).filter(Boolean);
-app.use(cors({origin(origin,cb){if(!origin||origins.includes('*')||origins.includes(origin))return cb(null,true);return cb(new Error('Origin not allowed by CORS.'));},methods:['GET','POST','PUT','PATCH','DELETE','OPTIONS'],allowedHeaders:['Content-Type','Authorization'],maxAge:86400}));
-app.use(express.urlencoded({extended:false,limit:'100kb'}));app.use(express.json({limit:'1mb'}));
+// Keep production origins from APP_ORIGIN and explicitly allow local VS Code Live Server.
+// Do not use a wildcard: Firestore-backed APIs remain protected by Firebase authentication.
+const configuredOrigins=String(process.env.APP_ORIGIN||'https://nt-1-mu.vercel.app').split(',').map(v=>v.trim()).filter(Boolean);
+const localDevOrigins=['http://127.0.0.1:5500','http://localhost:5500'];
+const origins=[...new Set([...configuredOrigins,...localDevOrigins])];
+app.use(cors({origin(origin,cb){
+ if(!origin||origins.includes('*')||origins.includes(origin))return cb(null,true);
+ console.warn(`[NT CORS] Blocked origin: ${origin}`);
+ return cb(null,false);
+},methods:['GET','POST','PUT','PATCH','DELETE','OPTIONS'],allowedHeaders:['Content-Type','Authorization','Range','X-NT-Selar-Hook-Token'],exposedHeaders:['Content-Range','Accept-Ranges','Content-Disposition'],maxAge:86400,optionsSuccessStatus:204}));
+app.use(express.urlencoded({extended:false,limit:'100kb'}));app.use(express.json({limit:'1mb',verify:(req,res,buf)=>{req.rawBody=Buffer.from(buf);}}));
 const authLimiter=rateLimit({windowMs:Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS||900000),max:Number(process.env.AUTH_RATE_LIMIT_MAX||12),standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Please wait and try again.'}});
 app.get('/health',(_req,res)=>res.json({ok:true,service:'nt-technologies-api',project:process.env.FIREBASE_PROJECT_ID||'n-technologies-d88d0',time:new Date().toISOString()}));
+app.post('/api/premium/selar/webhook',asyncRoute(premiumModule.handleSelarWebhook));
 app.use('/api/auth/login',authLimiter);app.use('/api/auth/signup',authLimiter);app.use('/api/auth/forgot-pin',authLimiter);app.use('/api/auth',authRoutes);
 
 // Public PayFast ITN callbacks. New Business billing is isolated from existing payment modules.
@@ -59,6 +71,8 @@ app.post('/api/payments/payfast/itn',asyncRoute(async(req,res)=>{
   tx.set(getDb().collection('users').doc(p.phone),{wallet:{coins:admin.firestore.FieldValue.increment(p.coins)}},{merge:true});tx.update(ref,{status:'complete',pfPaymentId:String(data.pf_payment_id||''),completedAt:admin.firestore.FieldValue.serverTimestamp()});tx.create(getDb().collection('walletLedger').doc(),{type:'coin_purchase',phone:p.phone,coins:p.coins,amountCents:p.amountCents,paymentId:id,createdAt:admin.firestore.FieldValue.serverTimestamp()});
  });res.status(200).send('OK');
 }));
+app.use('/api/calls',requireFirebaseUser,callsModule.router);
+app.use('/api/offline',requireFirebaseUser,offlineRoutes);
 app.use('/api/payments',requireFirebaseUser,paymentRoutes);
 app.use('/api/reels',requireFirebaseUser,commentRoutes);
 app.use('/api/search',requireFirebaseUser,searchRoutes);
@@ -90,6 +104,11 @@ console.log(`[NT PayFast] mode=${process.env.PAYFAST_SANDBOX !== 'false' ? 'sand
 try{initFirebase();
  // Server-side expiry for Live Location sessions (10-second sweep; coordinates are deleted on expiry).
  setInterval(async()=>{try{const count=await liveLocationRoutes.expireLiveLocationSessions();if(count)console.log(`[NT Live Location] Expired ${count} session(s).`);}catch(e){console.error('[NT Live Location] Expiry cleanup:',e.message);}},10000).unref?.();
+ // Server-side Live heartbeat expiry: close broadcasts whose host stopped heartbeating for 60 seconds.
+ setInterval(async()=>{try{const now=Date.now(),snap=await getDb().collection('reels').where('status','==','live').limit(500).get();for(const d of snap.docs){const x=d.data()||{};if(x.type!=='live')continue;const hb=Number(x.lastHeartbeatAtMs||0)||(x.heartbeatAt?.toMillis?.()||0),started=x.startedAt?.toMillis?.()||Date.parse(x.startedAt)||0;const last=hb||started;if(last&&now-last>60000){const endedAt=new Date().toISOString();await Promise.all([d.ref.set({status:'ended',endedAt,viewerCount:0,viewersCount:0,autoEnded:true,autoEndedReason:'heartbeat_timeout'},{merge:true}),getDb().collection('lives').doc(d.id).set({status:'ended',endedAt,viewerCount:0,viewersCount:0,autoEnded:true,autoEndedReason:'heartbeat_timeout'},{merge:true})]);}}}catch(e){console.error('[NT Live] Auto-end sweep:',e.message);}},10000).unref?.();
+ // Server-side scheduled call push delivery; works independently of the browser while Render is running.
+ setInterval(async()=>{try{const n=await callsModule.processScheduledCalls();if(n)console.log(`[NT Calls] Delivered ${n} scheduled reminder(s).`);}catch(e){console.error('[NT Calls] Schedule sweep:',e.message);}},10000).unref?.();
+ setInterval(async()=>{try{const n=await callsModule.processStaleCalls();if(n)console.log(`[NT Calls] Marked ${n} unanswered call(s) missed.`);}catch(e){console.error('[NT Calls] Missed-call sweep:',e.message);}},10000).unref?.();
  // Server-side cleanup for real disappearing group messages (runs once per minute).
  setInterval(async()=>{try{const expired=await getDb().collectionGroup('messages').where('expiresAt','<=',admin.firestore.Timestamp.now()).limit(200).get();if(expired.empty)return;const batch=getDb().batch();expired.docs.forEach(d=>batch.delete(d.ref));await batch.commit();console.log(`[NT Groups] Expired ${expired.size} disappearing messages.`);}catch(e){console.error('[NT Groups] Expiry cleanup:',e.message);}},60000).unref?.();
  app.listen(port,'0.0.0.0',()=>console.log(`NT Technologies API listening on ${port}`));}catch(e){console.error('Startup failed:',e.message);process.exit(1);}
