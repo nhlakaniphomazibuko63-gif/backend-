@@ -1,0 +1,219 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null && request.auth.token.phone is string; }
+    function myPhone() { return request.auth.token.phone; }
+    function ownerOf(data) { return signedIn() && (data.userId == myPhone() || data.userPhone == myPhone()); }
+    function followingOwner(owner) {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(myPhone())/following/$(owner));
+    }
+    function friendsWith(owner) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(myPhone())/contacts/$(owner))
+        && exists(/databases/$(database)/documents/users/$(owner)/contacts/$(myPhone()));
+    }
+    function canReadReel(data) {
+      return data.privacy == 'public'
+        || ownerOf(data)
+        || (data.privacy == 'followers' && data.userId is string && followingOwner(data.userId))
+        || (data.privacy == 'friends' && data.userId is string && friendsWith(data.userId))
+        || (data.privacy == 'contacts_only' && data.userId is string
+          && exists(/databases/$(database)/documents/users/$(data.userId)/contacts/$(myPhone())))
+        || (data.privacy == 'contacts_except' && data.userId is string
+          && exists(/databases/$(database)/documents/users/$(data.userId)/contacts/$(myPhone()))
+          && !(data.excludedUserIds is list && data.excludedUserIds.hasAny([myPhone()])))
+        || (data.privacy == 'friends_except' && data.userId is string && friendsWith(data.userId)
+          && !(data.excludedUserIds is list && data.excludedUserIds.hasAny([myPhone()])));
+    }
+
+    // Existing phone-number document IDs are retained. Public profile fields can be read by signed-in users.
+    match /users/{phone} {
+      allow read: if signedIn();
+      allow create, update, delete: if signedIn() && myPhone() == phone;
+      match /following/{targetPhone} {
+        allow read: if signedIn() && myPhone() == phone;
+        allow write: if false; // Follow changes go through the authenticated API.
+      }
+      match /followers/{followerPhone} {
+        allow read: if signedIn() && (myPhone() == phone || myPhone() == followerPhone);
+        allow write: if false;
+      }
+      match /contacts/{otherPhone} {
+        allow read: if signedIn() && (myPhone() == phone || myPhone() == otherPhone);
+        allow write: if signedIn() && myPhone() == phone;
+      }
+    }
+
+    match /reels/{reelId} {
+      // Public content can be read without login. Restricted content requires a valid phone identity.
+      allow read: if resource.data.privacy == 'public' || canReadReel(resource.data);
+      // Creation, edits, and deletion go through the trusted API so owner/metadata cannot be forged.
+      allow create, update, delete: if false;
+      match /comments/{commentId} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false; // API writes comments and count atomically.
+      }
+      match /likes/{phone} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false;
+      }
+      match /saves/{phone} {
+        allow read: if signedIn() && myPhone() == phone;
+        allow write: if false;
+      }
+      match /shares/{shareId} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false;
+      }
+      match /gifts/{giftId} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false;
+      }
+      match /viewers/{phone} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false;
+      }
+      match /liveComments/{commentId} {
+        allow read: if canReadReel(get(/databases/$(database)/documents/reels/$(reelId)).data);
+        allow write: if false;
+      }
+    }
+
+
+    // WebRTC calls: each call is private to its caller and callee. The caller creates
+    // the offer; only the callee can publish an answer; either participant can end
+    // the call or clear only their own history entry.
+    function callExists(callId) {
+      return exists(/databases/$(database)/documents/calls/$(callId));
+    }
+    function callData(callId) {
+      return get(/databases/$(database)/documents/calls/$(callId)).data;
+    }
+    function isCallCaller(data) { return signedIn() && data.caller == myPhone(); }
+    function isCallCallee(data) { return signedIn() && data.callee == myPhone(); }
+    function isCallParticipant(data) { return isCallCaller(data) || isCallCallee(data); }
+    function validHistoryClear() {
+      return request.resource.data.historyClearedFor is list
+        && request.resource.data.historyClearedFor.hasAll(resource.data.historyClearedFor is list ? resource.data.historyClearedFor : [])
+        && request.resource.data.historyClearedFor.hasAny([myPhone()])
+        && request.resource.data.historyClearedFor.size() == ((resource.data.historyClearedFor is list ? resource.data.historyClearedFor.size() : 0) + 1);
+    }
+    match /calls/{callId} {
+      allow create: if signedIn()
+        && request.resource.data.caller == myPhone()
+        && request.resource.data.callee is string
+        && request.resource.data.callee.size() >= 7
+        && request.resource.data.callee != myPhone()
+        && request.resource.data.status == 'ringing'
+        && request.resource.data.offer is map
+        && request.resource.data.offer.type == 'offer'
+        && request.resource.data.offer.sdp is string
+        && request.resource.data.type in ['audio', 'video']
+        && request.resource.data.createdAt is number
+        && request.resource.data.keys().hasOnly(['caller','callee','room','displayName','type','offer','status','createdAt']);
+      allow read: if isCallParticipant(resource.data);
+      allow update: if isCallParticipant(resource.data)
+        && request.resource.data.caller == resource.data.caller
+        && request.resource.data.callee == resource.data.callee
+        && request.resource.data.offer == resource.data.offer
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answer','status','missed','endedAt','answeredAt','durationSeconds','historyClearedFor'])
+        && (
+          // Clearing call history is a participant-only, isolated preference update.
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['historyClearedFor'])
+            && validHistoryClear())
+          ||
+          (isCallCaller(resource.data)
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['answer','answeredAt','historyClearedFor'])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['status']) || request.resource.data.status in ['ringing','missed','ended'])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['missed']) || request.resource.data.missed == true))
+          ||
+          (isCallCallee(resource.data)
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['historyClearedFor'])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['answer']) || (request.resource.data.answer is map && request.resource.data.answer.type == 'answer' && request.resource.data.answer.sdp is string))
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['status']) || request.resource.data.status in ['answered','missed','declined','ended'])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['missed']) || request.resource.data.missed == true))
+        );
+      allow delete: if false;
+      match /callerCandidates/{candidateId} {
+        allow read: if callExists(callId) && isCallParticipant(callData(callId));
+        allow create: if callExists(callId) && isCallCaller(callData(callId))
+          && request.resource.data.candidate is string;
+        allow update, delete: if false;
+      }
+      match /calleeCandidates/{candidateId} {
+        allow read: if callExists(callId) && isCallParticipant(callData(callId));
+        allow create: if callExists(callId) && isCallCallee(callData(callId))
+          && request.resource.data.candidate is string;
+        allow update, delete: if false;
+      }
+    }
+
+    // Direct-message documents use the existing deterministic room ID:
+    // <smaller-normalized-phone>_<larger-normalized-phone>. A signed-in user
+    // can only access documents whose room contains their own phone identity.
+    function isChatParticipant(room) {
+      return signedIn() && room is string
+        && (room.matches('^' + myPhone() + '_[0-9]{7,15}$')
+          || room.matches('^[0-9]{7,15}_' + myPhone() + '$'));
+    }
+    function hasChatParticipants(data) {
+      return data.keys().hasAny(['participants'])
+        && data.participants is list
+        && data.participants.hasAny([myPhone()]);
+    }
+    function validChatParticipants(data) {
+      return data.participants is list
+        && data.participants.size() == 2
+        && data.participants[0] is string
+        && data.participants[1] is string
+        && data.participants[0].matches('^[0-9]{7,15}$')
+        && data.participants[1].matches('^[0-9]{7,15}$')
+        && data.participants[0] != data.participants[1]
+        && data.participants.hasAny([myPhone()])
+        && (data.room == data.participants[0] + '_' + data.participants[1]
+          || data.room == data.participants[1] + '_' + data.participants[0]);
+    }
+    function validChatCreate() {
+      return request.resource.data.room is string
+        && validChatParticipants(request.resource.data)
+        && request.resource.data.chat == request.resource.data.room
+        && request.resource.data.senderPhone == myPhone()
+        && request.resource.data.createdAt is number
+        && request.resource.data.sender is string
+        && request.resource.data.text is string;
+    }
+    match /chats/{messageId} {
+      // New inbox queries use participants array-contains myPhone(). Legacy
+      // room-specific queries remain readable only by one of the two room phones.
+      allow read: if hasChatParticipants(resource.data)
+        || isChatParticipant(resource.data.room);
+      // New messages must identify exactly the two room participants. Admin SDK
+      // missed-call writes bypass rules but the API verifies the call and pair.
+      allow create: if validChatCreate();
+      // Identity and participant list are immutable; only participants can react,
+      // vote, or tombstone a message.
+      allow update: if isChatParticipant(resource.data.room)
+        && request.resource.data.room == resource.data.room
+        && request.resource.data.chat == resource.data.chat
+        && request.resource.data.senderPhone == resource.data.senderPhone
+        && request.resource.data.participants == resource.data.participants
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['reactions','votes','text','media','deleted'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['deleted'])
+          || request.resource.data.deleted == true);
+      allow delete: if isChatParticipant(resource.data.room);
+    }
+
+    match /coinPayments/{paymentId} {
+      allow read: if signedIn() && resource.data.phone == myPhone();
+      allow write: if false;
+    }
+    match /walletLedger/{entryId} {
+      allow read: if signedIn() && resource.data.phone == myPhone();
+      allow write: if false;
+    }
+    match /platformAccounts/{id} { allow read, write: if false; }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
