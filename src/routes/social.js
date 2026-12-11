@@ -94,9 +94,80 @@ router.post('/users/:id/unfollow',asyncRoute((req,res)=>setFollow(req,res,false)
 // Account privacy and follow-request workflow. All mutations use the verified Firebase phone identity.
 router.get('/users/:id/privacy',asyncRoute(async(req,res)=>{const target=normPhone(req.params.id);const user=await findUser(target);if(!user)throw httpError(404,'Account not found.');const me=req.user.phone,privateAccount=!!(user.data()||{}).privateAccount;const following=await hasEdge(target,'followers',me),request=await user.ref.collection('followRequests').doc(me).get();res.set('Cache-Control','no-store').json({privateAccount,following,requested:request.exists,canView:!privateAccount||me===target||following});}));
 router.put('/users/me/privacy',asyncRoute(async(req,res)=>{const me=req.user.phone,privateAccount=req.body.privateAccount===true,ref=db().collection('users').doc(me);await ref.set({privateAccount,updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});let accepted=0;if(!privateAccount){const requests=await ref.collection('followRequests').where('status','==','pending').limit(500).get();for(const batchStart of Array.from({length:Math.ceil(requests.size/400)},(_,i)=>i*400)){const batch=db().batch();for(const d of requests.docs.slice(batchStart,batchStart+400)){const requester=normPhone(d.id||d.data()?.phone);if(!requester||requester===me)continue;const followingRef=db().collection('users').doc(requester).collection('following').doc(me),followerRef=ref.collection('followers').doc(requester);batch.set(followingRef,{phone:me,createdAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});batch.set(followerRef,{phone:requester,createdAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});batch.set(db().collection('users').doc(requester),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});batch.set(ref,{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});batch.delete(d.ref);accepted++;}await batch.commit();}}res.set('Cache-Control','no-store').json({ok:true,privateAccount,autoAccepted:accepted});}));
-router.get('/follow-requests',asyncRoute(async(req,res)=>{const ref=db().collection('users').doc(req.user.phone).collection('followRequests'),snap=await ref.where('status','==','pending').orderBy('createdAt','desc').limit(200).get(),items=[];for(const d of snap.docs){const who=normPhone(d.id||d.data()?.phone),u=await findUser(who),x=u?.data()||{};items.push({id:d.id,phone:who,name:String(x.name||x.displayName||x.username||who),username:String(x.username||x.userName||''),avatar:String(x.photo||x.photoURL||x.avatar||x.profilePhoto||''),createdAt:d.data()?.createdAt?.toDate?.().toISOString?.()||null});}res.set('Cache-Control','no-store').json({items,count:items.length});}));
-router.post('/follow-requests/:phone/accept',asyncRoute(async(req,res)=>{const owner=req.user.phone,who=normPhone(req.params.phone);if(!who||who===owner)throw httpError(400,'Invalid follow request.');const ref=db().collection('users').doc(owner).collection('followRequests').doc(who),request=await ref.get();if(!request.exists||request.data()?.status!=='pending')throw httpError(404,'Pending follow request not found.');const mine=db().collection('users').doc(who).collection('following').doc(owner),theirs=db().collection('users').doc(owner).collection('followers').doc(who);await db().runTransaction(async tx=>{const [a,b]=await Promise.all([tx.get(mine),tx.get(theirs)]);if(!a.exists){tx.set(mine,{phone:owner,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(db().collection('users').doc(who),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});}if(!b.exists){tx.set(theirs,{phone:who,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(db().collection('users').doc(owner),{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});}tx.delete(ref);});const actor=await db().collection('users').doc(owner).get(),a=actor.data()||{};await createNotification({recipientId:who,actorId:owner,type:'follow_accepted',body:`${a.name||a.username||owner} accepted your follow request.`}).catch(()=>{});res.json({ok:true,accepted:true});}));
-router.post('/follow-requests/:phone/decline',asyncRoute(async(req,res)=>{const ref=db().collection('users').doc(req.user.phone).collection('followRequests').doc(normPhone(req.params.phone)),snap=await ref.get();if(!snap.exists)throw httpError(404,'Follow request not found.');await ref.delete();res.json({ok:true,declined:true});}));
+// Follow-request endpoints deliberately avoid Firestore composite-index requirements.
+// Requests are stored below the actual user document reference used at request time,
+// which may be a local (0...) or canonical (27...) phone document ID.
+async function resolveAccountRef(phone){
+  const snap=await findUser(phone);
+  return snap ? snap.ref : db().collection('users').doc(normPhone(phone));
+}
+function requestTime(value){
+  if(value && typeof value.toDate==='function') return value.toDate().toISOString();
+  if(value instanceof Date) return value.toISOString();
+  if(typeof value==='number') return new Date(value).toISOString();
+  if(typeof value==='string' && value) { const d=new Date(value); if(!Number.isNaN(d.getTime())) return d.toISOString(); }
+  return null;
+}
+router.get('/follow-requests',asyncRoute(async(req,res)=>{
+  const owner=normPhone(req.user.phone);
+  if(!owner) throw httpError(401,'A verified account is required.');
+  const ownerRef=await resolveAccountRef(owner);
+  // Fetch a bounded set and sort in memory: where(status)+orderBy(createdAt)
+  // can fail with Firestore FAILED_PRECONDITION when a composite index is absent.
+  const snap=await ownerRef.collection('followRequests').limit(500).get();
+  const pending=snap.docs.filter(d=>{
+    const x=d.data()||{};
+    return x.status==='pending' || (!x.status && (x.requesterPhone||x.phone||d.id));
+  }).sort((a,b)=>{
+    const ta=requestTime(a.data()?.createdAt),tb=requestTime(b.data()?.createdAt);
+    return (tb?Date.parse(tb):0)-(ta?Date.parse(ta):0);
+  }).slice(0,200);
+  const items=[];
+  for(const d of pending){
+    const data=d.data()||{};
+    const who=normPhone(data.requesterPhone||data.phone||d.id);
+    if(!who || who===owner) continue;
+    let userSnap=null;
+    try { userSnap=await findUser(who); } catch(err) { console.error('[follow-requests] requester lookup:',err.message); }
+    const u=userSnap?.data()||{};
+    items.push({
+      id:d.id, phone:who,
+      name:String(u.name||u.displayName||u.username||data.name||who),
+      username:String(u.username||u.userName||data.username||''),
+      avatar:String(u.photo||u.photoURL||u.avatar||u.profilePicture||u.profilePhoto||data.avatar||''),
+      photo:String(u.photo||u.photoURL||u.avatar||u.profilePicture||u.profilePhoto||data.avatar||''),
+      createdAt:requestTime(data.createdAt)
+    });
+  }
+  res.set('Cache-Control','no-store').json({ok:true,items,count:items.length});
+}));
+router.post('/follow-requests/:phone/accept',asyncRoute(async(req,res)=>{
+  const owner=normPhone(req.user.phone),who=normPhone(req.params.phone);
+  if(!owner||!who||who===owner) throw httpError(400,'Invalid follow request.');
+  const ownerRef=await resolveAccountRef(owner),requestRef=ownerRef.collection('followRequests').doc(who);
+  const requesterRef=await resolveAccountRef(who);
+  const mine=requesterRef.collection('following').doc(owner),theirs=ownerRef.collection('followers').doc(who);
+  await db().runTransaction(async tx=>{
+    const [requestSnap,a,b]=await Promise.all([tx.get(requestRef),tx.get(mine),tx.get(theirs)]);
+    const requestData=requestSnap.data()||{};
+    if(!requestSnap.exists || (requestData.status && requestData.status!=='pending')) throw httpError(404,'Pending follow request not found.');
+    if(!a.exists){tx.set(mine,{phone:owner,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(requesterRef,{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});}
+    if(!b.exists){tx.set(theirs,{phone:who,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(ownerRef,{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});}
+    tx.delete(requestRef);
+  });
+  const actor=await ownerRef.get(),a=actor.data()||{};
+  await createNotification({recipientId:who,actorId:owner,type:'follow_accepted',body:`${a.name||a.displayName||a.username||owner} accepted your follow request.`}).catch(e=>console.error('[notifications] follow accepted:',e.message));
+  res.set('Cache-Control','no-store').json({ok:true,accepted:true});
+}));
+router.post('/follow-requests/:phone/decline',asyncRoute(async(req,res)=>{
+  const owner=normPhone(req.user.phone),who=normPhone(req.params.phone);
+  if(!owner||!who||who===owner) throw httpError(400,'Invalid follow request.');
+  const ownerRef=await resolveAccountRef(owner),requestRef=ownerRef.collection('followRequests').doc(who);
+  const snap=await requestRef.get();
+  if(!snap.exists) throw httpError(404,'Follow request not found.');
+  await requestRef.delete();
+  res.set('Cache-Control','no-store').json({ok:true,declined:true});
+}));
 
 router.get('/users/:id/received-likes',asyncRoute(async(req,res)=>{
   const owner=normPhone(req.params.id);if(!owner||owner!==req.user.phone)throw httpError(403,'You can view received likes only for your own account.');
