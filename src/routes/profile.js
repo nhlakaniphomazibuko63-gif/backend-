@@ -10,6 +10,27 @@ const clean=(v,n=300)=>String(v??'').trim().slice(0,n);
 
 // Authenticated profile read/update. Firestore access stays on the Admin SDK;
 // the phone identity comes only from the verified Firebase ID token.
+// Authenticated profile-photo upload. The client sends image data to this backend;
+// this route uploads it to Cloudinary and returns the canonical avatar_url.
+router.post('/photo',asyncRoute(async(req,res)=>{
+  const body=req.body||{},data=String(body.image_data||'');
+  const match=data.match(/^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i);
+  if(!match)throw httpError(400,'A valid image upload is required.','invalid_profile_image');
+  const bytes=Buffer.from(match[2],'base64');
+  if(!bytes.length||bytes.length>700*1024)throw httpError(413,'Profile image must be 700 KB or smaller after compression.','profile_image_too_large');
+  const cloud=process.env.CLOUDINARY_CLOUD_NAME||'lryyirgk';
+  const preset=process.env.CLOUDINARY_UPLOAD_PRESET||'neatalk_upload';
+  const form=new FormData();
+  form.append('file',new Blob([bytes],{type:match[1]}),'nt-profile.'+({ 'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif' }[match[1].toLowerCase()]||'jpg'));
+  form.append('upload_preset',preset);
+  form.append('folder','nt_profile_photos');
+  const response=await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(cloud)}/image/upload`,{method:'POST',body:form});
+  const raw=await response.text();let result={};try{result=raw?JSON.parse(raw):{};}catch{}
+  if(!response.ok||!result.secure_url)throw httpError(502,'Profile image upload failed at the media provider.','profile_upload_failed');
+  const avatar_url=clean(result.secure_url,2000);
+  res.set('Cache-Control','no-store');res.status(201).json({ok:true,avatar_url});
+}));
+
 router.get('/me',asyncRoute(async(req,res)=>{
   const ref=ownedUser(req);
   const snap=await ref.get();
@@ -23,8 +44,7 @@ router.get('/me',asyncRoute(async(req,res)=>{
     about:clean(d.about||d.bio,500),
     link:clean(d.link||d.website,500),
     website:clean(d.website||d.link,500),
-    photo:clean(d.photo||d.photoURL,2000),
-    photoURL:clean(d.photoURL||d.photo,2000)
+    avatar_url:clean(d.avatar_url,2000)
   }});
 }));
 router.put('/me',asyncRoute(async(req,res)=>{
@@ -38,17 +58,17 @@ router.put('/me',asyncRoute(async(req,res)=>{
   const link=clean(body.link,500);
   if(!name)throw httpError(400,'Name is required.','invalid_profile');
   if(username&&!/^[a-zA-Z0-9._]{2,30}$/.test(username))throw httpError(400,'Username must be 2–30 characters using letters, numbers, dots or underscores.','invalid_username');
-  for(const value of [link,clean(body.photo,2000)]){
+  for(const value of [link,clean(body.avatar_url,2000)]){
     if(value){let parsed;try{parsed=new URL(value);}catch{throw httpError(400,'Profile links must be valid URLs.','invalid_profile_url');}
       if(!['https:','http:'].includes(parsed.protocol))throw httpError(400,'Profile links must use HTTP or HTTPS.','invalid_profile_url');}
   }
   const patch={name,username,bio,about:bio,link,website:link,profileUpdatedAt:ts()};
-  // An empty photo field means "keep the existing photo", never erase it.
-  const photo=clean(body.photo,2000);
-  if(photo){patch.photo=photo;patch.photoURL=photo;}
+  // Empty/omitted avatar_url means keep the existing image.
+  const avatar_url=clean(body.avatar_url,2000);
+  if(avatar_url){patch.avatar_url=avatar_url;}
   await ref.set(patch,{merge:true});
   const latest=await ref.get(),d=latest.data()||{};
-  const profile={name:clean(d.name||d.displayName,80),username:clean(d.username,30).replace(/^@/,''),bio:clean(d.bio||d.about,500),about:clean(d.about||d.bio,500),link:clean(d.link||d.website,500),website:clean(d.website||d.link,500),photo:clean(d.photo||d.photoURL,2000),photoURL:clean(d.photoURL||d.photo,2000)};
+  const profile={name:clean(d.name||d.displayName,80),username:clean(d.username,30).replace(/^@/,''),bio:clean(d.bio||d.about,500),about:clean(d.about||d.bio,500),link:clean(d.link||d.website,500),website:clean(d.website||d.link,500),avatar_url:clean(d.avatar_url,2000)};
   res.set('Cache-Control','no-store');
   res.json({ok:true,profile});
 }));
@@ -64,19 +84,27 @@ router.get('/',asyncRoute(async(req,res)=>{
   res.set('Cache-Control','no-store');
   res.json({profile:{
     name:clean(d.name||d.displayName,80),
-    bio:clean(d.bio||d.about,500)
+    username:clean(d.username,30).replace(/^@/,''),
+    bio:clean(d.bio||d.about,500),about:clean(d.about||d.bio,500),
+    link:clean(d.link||d.website,500),website:clean(d.website||d.link,500),
+    photo:clean(d.photo||d.photoURL||d.avatar||d.profilePhoto,2000),
+    photoURL:clean(d.photoURL||d.photo||d.avatar||d.profilePhoto,2000)
   }});
 }));
 router.put('/',asyncRoute(async(req,res)=>{
-  const body=req.body||{};
-  const name=clean(body.name,80);
+  const body=req.body||{},name=clean(body.name,80);
   if(!name)throw httpError(400,'Name is required.','invalid_profile');
-  const bio=clean(body.bio,500);
-  const ref=ownedUser(req);
-  await ref.set({name,bio,about:bio,profileUpdatedAt:ts()},{merge:true});
-  const latest=await ref.get(),d=latest.data()||{};
-  res.set('Cache-Control','no-store');
-  res.json({ok:true,profile:{name:clean(d.name||d.displayName,80),bio:clean(d.bio||d.about,500)}});
+  const bio=clean(body.bio,500),username=clean(body.username,30).replace(/^@/,''),link=clean(body.link||body.website,500),photo=clean(body.photo||body.photoURL,2000);
+  if(username&&!/^[a-zA-Z0-9._]{2,30}$/.test(username))throw httpError(400,'Username must be 2–30 characters using letters, numbers, dots or underscores.','invalid_username');
+  for(const value of [link,photo]){if(value){let parsed;try{parsed=new URL(value);}catch{throw httpError(400,'Profile links must be valid URLs.','invalid_profile_url');}if(!['https:','http:'].includes(parsed.protocol))throw httpError(400,'Profile links must use HTTP or HTTPS.','invalid_profile_url');}}
+  const patch={name,bio,about:bio,profileUpdatedAt:ts()};
+  if(Object.prototype.hasOwnProperty.call(body,'username'))patch.username=username;
+  if(Object.prototype.hasOwnProperty.call(body,'link')||Object.prototype.hasOwnProperty.call(body,'website')){patch.link=link;patch.website=link;}
+  // Empty/omitted photo means keep the existing profile picture.
+  if(photo){patch.photo=photo;patch.photoURL=photo;}
+  const ref=ownedUser(req);await ref.set(patch,{merge:true});
+  const latest=await ref.get(),d=latest.data()||{};res.set('Cache-Control','no-store');
+  res.json({ok:true,profile:{name:clean(d.name||d.displayName,80),username:clean(d.username,30).replace(/^@/,''),bio:clean(d.bio||d.about,500),about:clean(d.about||d.bio,500),link:clean(d.link||d.website,500),website:clean(d.website||d.link,500),photo:clean(d.photo||d.photoURL||d.avatar||d.profilePhoto,2000),photoURL:clean(d.photoURL||d.photo||d.avatar||d.profilePhoto,2000)}});
 }));
 // Drafts: every operation is scoped to the verified Firebase phone identity.
 router.get('/drafts',asyncRoute(async(req,res)=>{const s=await ownedUser(req).collection('drafts').orderBy('updatedAt','desc').limit(200).get();res.json({items:s.docs.map(d=>({id:d.id,...d.data()}))});}));
