@@ -8,7 +8,9 @@ async function requireFirebaseUser(req, _res, next) {
     if (!match) throw httpError(401, 'Sign in is required.', 'unauthenticated');
     const decoded = await getAuth().verifyIdToken(match[1], true);
     const phone = normPhone(decoded.phone);
-    if (!phone || decoded.ntAccount !== true) throw httpError(403, 'This account has no verified NT phone identity.', 'invalid_identity');
+    // NT custom-token UIDs are unique per canonical phone. This prevents an
+    // old Firebase session from being treated as a different phone account.
+    if (!phone || decoded.ntAccount !== true || decoded.uid !== `nt_${phone}`) throw httpError(403, 'This Firebase session does not belong to the selected NT phone account.', 'invalid_identity');
     req.user = { uid: decoded.uid, phone, claims: decoded };
     next();
   } catch (e) { next(e.status ? e : httpError(401, 'Your session is invalid or expired. Please sign in again.', 'invalid_token')); }
