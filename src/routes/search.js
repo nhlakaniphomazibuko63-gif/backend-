@@ -3,11 +3,13 @@ const express=require('express');
 const {getDb}=require('../lib/firebase');
 const {asyncRoute,normPhone}=require('../lib/http');
 const router=express.Router();
+const {canViewAccount}=require('../lib/privacy');
 const db=()=>getDb();
 function variants(p){const n=normPhone(p);if(!n)return [];const local=n.startsWith('27')?'0'+n.slice(2):n;return [...new Set([n,local,'+'+n])];}
 async function hasEdge(owner,col,target){const snaps=await Promise.all(variants(target).map(v=>db().collection('users').doc(owner).collection(col).doc(v).get()));return snaps.some(x=>x.exists);}
 async function canSee(viewer,x,viewerUid=''){
  const candidates=[x.ownerId,x.userId,x.authorId,x.userPhone,x.ownerPhone,x.uid].filter(Boolean).map(String);const isOwner=candidates.some(v=>v===String(viewerUid||'')||(normPhone(v)&&normPhone(v)===viewer));if(isOwner)return true;
+ const accountOwner=normPhone(x.userId||x.userPhone||x.authorId||x.ownerPhone);if(!(await canViewAccount(viewer,accountOwner)))return false;
  if(['only_me','only-me','private'].includes(String(x.visibility||'').toLowerCase()))return false;
  const owner=normPhone(x.userId||x.userPhone||x.authorId||x.ownerPhone);if(!owner)return false;
  async function allowed(p){p=String(p||'public').toLowerCase();if(['public','everyone'].includes(p))return true;if(['private','only_me','only-me'].includes(p))return false;if(['followers','followers_only'].includes(p))return hasEdge(owner,'followers',viewer);if(['contacts','contacts_only'].includes(p))return hasEdge(owner,'contacts',viewer);if(['friends','friends_only','friends_except'].includes(p)){const [a,b]=await Promise.all([hasEdge(owner,'contacts',viewer),hasEdge(viewer,'contacts',owner)]);return a&&b&&(p!=='friends_except'||!(x.excludedUserIds||[]).map(normPhone).includes(viewer));}return false;}

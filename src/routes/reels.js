@@ -5,6 +5,7 @@ const https=require('https');
 const {getDb,admin}=require('../lib/firebase');
 const {httpError,asyncRoute,normPhone}=require('../lib/http');
 const router=express.Router();
+const {canViewAccount}=require('../lib/privacy');
 const db=()=>getDb();
 const phoneVariants=value=>{const p=normPhone(value);if(!p)return[];const local=p.startsWith('27')?'0'+p.slice(2):p;return [...new Set([p,local,'+'+p])];};
 async function hasEdge(owner,collection,person){
@@ -31,6 +32,7 @@ async function canViewerRead(viewer,item,viewerUid=''){
  const owner=normPhone(ownerValue);
  const isOwner=reelOwnerMatches(item,viewer,viewerUid);
  if(isOwner)return true;
+ if(!(await canViewAccount(viewer,owner)))return false;
  const visibility=String(item.visibility||'').toLowerCase();
  if(['only_me','only-me','private'].includes(visibility))return false;
  if(!owner)return false;
