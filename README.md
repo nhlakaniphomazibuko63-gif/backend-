@@ -299,16 +299,3 @@ Run `npm run test:business-trial` to run the 10 isolated tests for trial windows
 ## Hotfix 15
 
 Hotfix 15 adds authenticated LiveKit one-to-one calling, Firestore-backed call scheduling and favorites, FCM push registration, missed-call processing, permanent Hide Live webhook handling, subscription renew/cancel/status routes, backend-backed resumable offline downloads, and Live heartbeat expiry. Read `HOTFIX-15-REALTIME-CALLS-HIDE-LIVE-OFFLINE.md` before deploying; it documents required Render environment variables and the frontend service-worker asset.
-
-
-## In-app notifications (added)
-Authenticated endpoints:
-- `GET /api/notifications?limit=50` — returns the signed-in user's notifications and total unread count.
-- `PATCH /api/notifications/:notificationId/read` — marks one notification read.
-- `PATCH /api/notifications/read-all` — marks up to 400 unread notifications read.
-
-Like, comment, and follow actions create notification documents under
-`users/{recipientPhone}/notifications/{notificationId}`. Notifications are skipped
-when the recipient's top-level `notificationsOn` field is explicitly `false`.
-The backend derives the actor from the verified Firebase session and the recipient
-from the Reel owner or follow target; clients cannot choose another recipient.
