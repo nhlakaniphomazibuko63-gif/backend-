@@ -77,7 +77,7 @@ app.post('/api/payments/payfast/itn',asyncRoute(async(req,res)=>{
 app.use('/api/calls',requireFirebaseUser,callsModule.router);
 app.use('/api/offline',requireFirebaseUser,offlineRoutes);
 app.use('/api/notifications',requireFirebaseUser,notificationRoutes);
-app.use('/api/owner',requireFirebaseUser,reelOwnerRepairRoutes);
+// Old Reel-owner repair route intentionally disabled; repair workflow was cancelled.
 app.use('/api/payments',requireFirebaseUser,paymentRoutes);
 app.use('/api/reels',requireFirebaseUser,commentRoutes);
 app.use('/api/search',requireFirebaseUser,searchRoutes);
