@@ -13,9 +13,18 @@ async function hasEdge(owner,collection,person){
  return false;
 }
 function reelOwnerMatches(item,viewerPhone,viewerUid){
- const candidates=[item.ownerId,item.userId,item.authorId,item.userPhone,item.ownerPhone,item.uid].filter(v=>v!==undefined&&v!==null&&String(v).trim()).map(v=>String(v).trim());
  const phone=normPhone(viewerPhone);
- return candidates.some(v=>v===String(viewerUid||'') || (phone && normPhone(v)===phone));
+ // Prefer explicit phone identity. A shared Firebase UID must never make two
+ // different phone/PIN accounts owners of one another's Reels.
+ const explicitPhones=[item.authorPhone,item.ownerPhone,item.userPhone,item.phone]
+  .filter(v=>v!==undefined&&v!==null&&String(v).trim());
+ const legacyIds=[item.authorId,item.ownerId,item.userId]
+  .filter(v=>v!==undefined&&v!==null&&String(v).trim());
+ const phoneLike=v=>{const digits=String(v).replace(/\D/g,'');return digits.length>=9&&digits.length<=15;};
+ const phoneCandidates=[...explicitPhones,...legacyIds.filter(phoneLike)];
+ if(phoneCandidates.length) return !!phone&&phoneCandidates.some(v=>normPhone(v)===phone);
+ // UID fallback is allowed only for legacy records with no phone identity at all.
+ return !!viewerUid&&[item.uid,item.authorId,item.ownerId,item.userId].some(v=>String(v||'')===String(viewerUid));
 }
 async function canViewerRead(viewer,item,viewerUid=''){
  const ownerValue=item.userId||item.userPhone||item.authorId||item.ownerPhone||'';
@@ -98,10 +107,12 @@ router.patch('/:reelId/visibility',asyncRoute(async(req,res)=>{
 }));
 
 router.delete('/:reelId',asyncRoute(async(req,res)=>{
- const ref=getDb().collection('reels').doc(req.params.reelId);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');const data=snap.data();if(normPhone(data.userId||data.userPhone)!==req.user.phone)throw httpError(403,'You can only delete your own post.');
+ const reelId=String(req.params.reelId||'');if(!reelId)throw httpError(400,'Reel ID is required.');
+ const ref=getDb().collection('reels').doc(reelId);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');const data=snap.data()||{};
+ if(!reelOwnerMatches(data,req.user.phone,req.user.uid))throw httpError(403,'You can only delete a Reel belonging to your signed-in phone account.');
  const mediaUrl=String(data.media||data.videoUrl||data.imageUrl||'');const inferred=(()=>{try{const u=new URL(mediaUrl);if(u.hostname!=='res.cloudinary.com')return '';const m=u.pathname.match(/\/(?:image|video|raw)\/upload\/(?:v\d+\/)?(.+)$/);return m?m[1].replace(/\.[A-Za-z0-9]+$/,''):'';}catch{return '';}})();const publicId=String(data.cloudinaryPublicId||inferred);const resource=['image','video','raw'].includes(data.cloudinaryResourceType)?data.cloudinaryResourceType:(mediaUrl.includes('/image/upload/')?'image':data.type==='photo'?'image':'video');
  // Remove media first. If this fails, retain the Firestore post so it is not orphaned.
  if(publicId)await cloudinaryDestroy(publicId,resource);
- await ref.delete();res.json({ok:true,deletedId:req.params.reelId});
+ await ref.delete();res.set('Cache-Control','no-store').json({ok:true,deletedId:reelId,deleted:true});
 }));
 module.exports=router;
