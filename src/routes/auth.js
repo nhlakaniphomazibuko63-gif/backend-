@@ -11,10 +11,13 @@ const accountDefaults = (phone, name, email) => ({
   business: { address:'', category:'', description:'', email:'', hours:'', logo:'', name:'', phone:'', posts:[], products:[], services:[], website:'', whatsapp:'' }
 });
 function phoneDocCandidates(input) {
+  // Accept both South African national (0XXXXXXXXX) and international
+  // (27XXXXXXXXX) forms, but resolve both to the same canonical account.
   const digits = String(input || '').replace(/\D/g, '').slice(0, 15);
   const canonical = normPhone(digits);
-  const legacy = canonical.startsWith('27') ? '0' + canonical.slice(2) : (digits.startsWith('0') ? digits : '');
-  return [...new Set([canonical, legacy, digits].filter(Boolean))].map(id => ({ id, ref: getDb().collection('users').doc(id) }));
+  const national = canonical.startsWith('27') ? '0' + canonical.slice(2) : (digits.startsWith('0') ? digits : '');
+  const candidates = [...new Set([canonical, national, digits].filter(Boolean))];
+  return candidates.map(id => ({ id, ref: getDb().collection('users').doc(id) }));
 }
 function isOwnerIdentity(phone, data) {
   const canonical = normPhone(phone);
@@ -30,12 +33,16 @@ async function findAccounts(phone) {
   return found;
 }
 async function issueToken(phone, profile, options = {}) {
-  const auth = getAuth(); const uid = `nt_${phone}`;
-  try { await auth.getUser(uid); } catch (e) { if (e.code !== 'auth/user-not-found') throw e; await auth.createUser({ uid }); }
-  const claims = { phone, ntAccount: true, ...(options.owner ? { owner: true } : {}) };
+  const auth = getAuth();
+  // The phone number is the account identity. Use one stable canonical UID
+  // for both 0XXXXXXXXX and 27XXXXXXXXX login spellings.
+  const uid = `nt_${normPhone(phone)}`;
+  try { await auth.getUser(uid); }
+  catch (e) { if (e.code !== 'auth/user-not-found') throw e; await auth.createUser({ uid }); }
+  const claims = { phone: normPhone(phone), ntAccount: true, ...(options.owner ? { owner: true } : {}) };
   await auth.setCustomUserClaims(uid, claims);
   const token = await auth.createCustomToken(uid, { ...claims, name: String(profile.name || '').slice(0,80) });
-  return { token, phone, name: String(profile.name || ''), ...(options.owner ? { owner: true } : {}) };
+  return { token, phone: normPhone(phone), uid, name: String(profile.name || ''), ...(options.owner ? { owner: true } : {}) };
 }
 router.post('/login', asyncRoute(async (req, res) => {
   const phone = normPhone(req.body.phone); const pin = String(req.body.pin || '');
@@ -56,10 +63,22 @@ router.post('/login', asyncRoute(async (req, res) => {
   if (!matched) throw httpError(401, 'Incorrect phone number or PIN.', 'incorrect_pin');
   const { ref, data } = matched;
   const ownerIdentity = isOwnerIdentity(phone, data);
-  const patch = { lastLogin: new Date().toISOString() };
+  const issued = await issueToken(phone, data, { owner: ownerIdentity && (validMasterPin || validNormalPin) });
+  const patch = {
+    phone,
+    lastLogin: new Date().toISOString(),
+    // Keep the Firestore profile linked to the current canonical Firebase UID.
+    firebaseUid: issued.uid,
+    authUid: issued.uid,
+    uid: issued.uid
+  };
   if (validNormalPin && !data.pinHash) { patch.pinHash = supplied; patch.pin = admin.firestore.FieldValue.delete(); }
-  await ref.set(patch, { merge: true });
-  res.json(await issueToken(phone, data, { owner: ownerIdentity && (validMasterPin || validNormalPin) }));
+  // The HTML app reads users/{canonicalPhone}. If this account was originally
+  // stored under 0XXXXXXXXX, migrate/merge its profile to users/27XXXXXXXXX.
+  const canonicalRef = getDb().collection('users').doc(phone);
+  await canonicalRef.set({ ...data, ...patch }, { merge: true });
+  if (ref.path !== canonicalRef.path) await ref.set(patch, { merge: true });
+  res.json(issued);
 }));
 router.post('/signup', asyncRoute(async (req, res) => {
   const phone = normPhone(req.body.phone); const pin = String(req.body.pin || ''); const name = String(req.body.name || '').trim().slice(0,80);
