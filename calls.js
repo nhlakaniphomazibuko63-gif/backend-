@@ -1,4 +1,5 @@
 'use strict';
+// This route contains no service-account credentials. Firebase Admin is initialized by ../lib/firebase.js from Render environment variables.
 const express=require('express');
 const {AccessToken}=require('livekit-server-sdk');
 const {getDb,admin}=require('../lib/firebase');

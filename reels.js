@@ -12,11 +12,22 @@ async function hasEdge(owner,collection,person){
  for(const id of a){for(const peer of b){const snap=await db().collection('users').doc(id).collection(collection).doc(peer).get();if(snap.exists)return true;}}
  return false;
 }
-async function canViewerRead(viewer,item){
- const owner=normPhone(item.userId||item.userPhone||'');if(!owner)return false;if(owner===viewer)return true;
+function reelOwnerMatches(item,viewerPhone,viewerUid){
+ const candidates=[item.ownerId,item.userId,item.authorId,item.userPhone,item.ownerPhone,item.uid].filter(v=>v!==undefined&&v!==null&&String(v).trim()).map(v=>String(v).trim());
+ const phone=normPhone(viewerPhone);
+ return candidates.some(v=>v===String(viewerUid||'') || (phone && normPhone(v)===phone));
+}
+async function canViewerRead(viewer,item,viewerUid=''){
+ const ownerValue=item.userId||item.userPhone||item.authorId||item.ownerPhone||'';
+ const owner=normPhone(ownerValue);
+ const isOwner=reelOwnerMatches(item,viewer,viewerUid);
+ if(isOwner)return true;
+ const visibility=String(item.visibility||'').toLowerCase();
+ if(['only_me','only-me','private'].includes(visibility))return false;
+ if(!owner)return false;
  const privacy=String(item.privacy||'public').toLowerCase();
- if(['public','everyone'].includes(privacy))return true;
  if(['private','only_me','only-me'].includes(privacy))return false;
+ if(['public','everyone'].includes(privacy))return true;
  if(privacy==='followers'||privacy==='followers_only')return hasEdge(owner,'followers',viewer);
  if(privacy==='contacts_only')return hasEdge(owner,'contacts',viewer);
  if(privacy==='contacts_except')return await hasEdge(owner,'contacts',viewer)&&!(item.excludedUserIds||[]).map(normPhone).includes(viewer);
@@ -26,6 +37,7 @@ async function canViewerRead(viewer,item){
  }
  return false;
 }
+
 function cloudinaryDestroy(publicId,resourceType){return new Promise((resolve,reject)=>{
   const cloud=process.env.CLOUDINARY_CLOUD_NAME||'lryyirgk';const key=process.env.CLOUDINARY_API_KEY;const secret=process.env.CLOUDINARY_API_SECRET;
   if(!key||!secret)return reject(httpError(503,'Cloudinary deletion is not configured.'));
@@ -40,11 +52,11 @@ router.get('/feed-v2',asyncRoute(async(req,res)=>{
  const viewer=req.user.phone,limit=Math.min(40,Math.max(1,Number(req.query.limit)||24)),cursor=String(req.query.cursor||'').slice(0,160);
  let cursorSnap=null;if(cursor){cursorSnap=await db().collection('reels').doc(cursor).get();if(!cursorSnap.exists)cursorSnap=null;}
  const items=[];let last=null,hasMore=false,loops=0;
- while(items.length<limit&&loops++<8){let q=db().collection('reels').orderBy('createdAt','desc').limit(100);if(cursorSnap)q=q.startAfter(cursorSnap);const snap=await q.get();if(snap.empty)break;let filled=false;for(const doc of snap.docs){last=doc;const item=doc.data()||{};if(!item.deleted&&item.hidden!==true&&await canViewerRead(viewer,item)){const created=item.createdAt?.toDate?.().toISOString?.()||item.createdAt||null;items.push({id:doc.id,...item,createdAt:created});if(items.length>=limit){filled=true;break;}}}if(last)cursorSnap=last;if(filled){hasMore=true;break;}if(snap.size<100){hasMore=false;break;}hasMore=true;
+ while(items.length<limit&&loops++<8){let q=db().collection('reels').orderBy('createdAt','desc').limit(100);if(cursorSnap)q=q.startAfter(cursorSnap);const snap=await q.get();if(snap.empty)break;let filled=false;for(const doc of snap.docs){last=doc;const item=doc.data()||{};if(!item.deleted&&item.hidden!==true&&await canViewerRead(viewer,item,req.user.uid)){const created=item.createdAt?.toDate?.().toISOString?.()||item.createdAt||null;items.push({id:doc.id,...item,createdAt:created});if(items.length>=limit){filled=true;break;}}}if(last)cursorSnap=last;if(filled){hasMore=true;break;}if(snap.size<100){hasMore=false;break;}hasMore=true;
  }
  // Legacy posts without createdAt are excluded by orderBy. If the first ordered
  // page is empty, make one bounded compatibility pass for those older records.
- if(!items.length&&!cursor){const legacy=await db().collection('reels').limit(500).get();for(const doc of legacy.docs){const item=doc.data()||{};if(item.createdAt||item.deleted||item.hidden===true||!await canViewerRead(viewer,item))continue;items.push({id:doc.id,...item,createdAt:null});if(items.length>=limit)break;}}
+ if(!items.length&&!cursor){const legacy=await db().collection('reels').limit(500).get();for(const doc of legacy.docs){const item=doc.data()||{};if(item.createdAt||item.deleted||item.hidden===true||!await canViewerRead(viewer,item,req.user.uid))continue;items.push({id:doc.id,...item,createdAt:null});if(items.length>=limit)break;}}
  res.set('Cache-Control','no-store');res.json({items,nextCursor:hasMore&&last?last.id:null});
 }));
 
@@ -64,6 +76,25 @@ router.post('/',asyncRoute(async(req,res)=>{
  if(type==='photo')data.imageUrl=media;if(type==='video')data.videoUrl=media;
  for(const key of ['contentType','mediaKind','cloudinaryPublicId','cloudinaryResourceType','originalFileName','sound','soundId','soundUrl','backgroundColor'])if(req.body[key]!==undefined)data[key]=String(req.body[key]).slice(0,1000);
  const ref=await db().collection('reels').add(data);console.log(`Reel saved to reels/${ref.id} by ${req.user.phone}, privacy=${privacy}`);res.status(201).json({id:ref.id,...data});
+}));
+
+router.patch('/:reelId/visibility',asyncRoute(async(req,res)=>{
+ const visibility=String(req.body.visibility||'').toLowerCase();
+ const allowed=['public','followers','friends','only_me','only-me','private'];
+ if(!allowed.includes(visibility))throw httpError(400,'Invalid visibility setting.');
+ const ref=db().collection('reels').doc(String(req.params.reelId));
+ const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');
+ const post=snap.data()||{};
+ if(!reelOwnerMatches(post,req.user.phone,req.user.uid)){
+  console.warn('[ONLY-ME] Visibility update denied; post owner fields:',JSON.stringify({id:snap.id,ownerId:post.ownerId,userId:post.userId,authorId:post.authorId,userPhone:post.userPhone,ownerPhone:post.ownerPhone,viewerUid:req.user.uid,viewerPhone:req.user.phone}));
+  throw httpError(403,'You can only change visibility of your own post.');
+ }
+ const privateMode=['only_me','only-me','private'].includes(visibility);
+ const update={visibility:privateMode?'only_me':visibility,privacy:privateMode?'private':visibility==='public'?'public':visibility,ownerId:post.ownerId||req.user.uid,updatedAt:admin.firestore.FieldValue.serverTimestamp()};
+ await ref.set(update,{merge:true});
+ const saved=await ref.get();const savedData=saved.data()||{};
+ console.log('[ONLY-ME] Visibility saved:',JSON.stringify({id:saved.id,visibility:savedData.visibility,privacy:savedData.privacy,ownerId:savedData.ownerId,userId:savedData.userId,authorId:savedData.authorId}));
+ res.set('Cache-Control','no-store').json({ok:true,id:saved.id,visibility:savedData.visibility,privacy:savedData.privacy});
 }));
 
 router.delete('/:reelId',asyncRoute(async(req,res)=>{
