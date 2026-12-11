@@ -13,20 +13,31 @@ const clean=(v,n=300)=>String(v??'').trim().slice(0,n);
 // Authenticated profile-photo upload. The client sends image data to this backend;
 // this route uploads it to Cloudinary and returns the canonical avatar_url.
 router.post('/photo',asyncRoute(async(req,res)=>{
+  const cloud=String(process.env.CLOUDINARY_CLOUD_NAME||'').trim();
+  const preset=String(process.env.CLOUDINARY_UPLOAD_PRESET||'').trim();
+  // Cloudinary is optional: missing configuration must not prevent API startup.
+  if(!cloud||!preset)throw httpError(503,'Profile photo uploads are not configured. Set CLOUDINARY_CLOUD_NAME and CLOUDINARY_UPLOAD_PRESET in Render.','cloudinary_not_configured');
   const body=req.body||{},data=String(body.image_data||'');
-  const match=data.match(/^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i);
-  if(!match)throw httpError(400,'A valid image upload is required.','invalid_profile_image');
+  const match=data.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/i);
+  if(!match)throw httpError(400,'A JPEG, PNG or WebP profile image is required.','invalid_profile_image');
   const bytes=Buffer.from(match[2],'base64');
   if(!bytes.length||bytes.length>700*1024)throw httpError(413,'Profile image must be 700 KB or smaller after compression.','profile_image_too_large');
-  const cloud=process.env.CLOUDINARY_CLOUD_NAME||'lryyirgk';
-  const preset=process.env.CLOUDINARY_UPLOAD_PRESET||'neatalk_upload';
   const form=new FormData();
-  form.append('file',new Blob([bytes],{type:match[1]}),'nt-profile.'+({ 'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif' }[match[1].toLowerCase()]||'jpg'));
+  form.append('file',new Blob([bytes],{type:match[1]}),'nt-profile.'+({'image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[match[1].toLowerCase()]));
   form.append('upload_preset',preset);
   form.append('folder','nt_profile_photos');
-  const response=await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(cloud)}/image/upload`,{method:'POST',body:form});
+  let response;
+  try{
+    response=await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(cloud)}/image/upload`,{method:'POST',body:form});
+  }catch(error){
+    console.error('[NT profile photo] Cloudinary request failed:',error.message);
+    throw httpError(502,'Could not reach the profile photo provider. Please try again.','profile_upload_unreachable');
+  }
   const raw=await response.text();let result={};try{result=raw?JSON.parse(raw):{};}catch{}
-  if(!response.ok||!result.secure_url)throw httpError(502,'Profile image upload failed at the media provider.','profile_upload_failed');
+  if(!response.ok||!result.secure_url){
+    console.error('[NT profile photo] Cloudinary rejected upload:',response.status,result?.error?.message||'No secure_url');
+    throw httpError(502,`Profile photo upload failed${response.status?` (provider HTTP ${response.status})`:''}. Check the Cloudinary upload preset.`,'profile_upload_failed');
+  }
   const avatar_url=clean(result.secure_url,2000);
   res.set('Cache-Control','no-store');res.status(201).json({ok:true,avatar_url});
 }));
