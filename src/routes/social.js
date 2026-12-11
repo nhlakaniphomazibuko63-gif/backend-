@@ -48,7 +48,7 @@ router.put('/follows/:targetPhone', asyncRoute(async (req,res) => {
     const [edge,targetDoc]=await Promise.all([tx.get(mine),tx.get(db().collection('users').doc(target))]); if(!targetDoc.exists) throw httpError(404,'Account not found.');
     if(edge.exists){tx.delete(mine);tx.delete(theirs);tx.set(db().collection('users').doc(phone),{followingCount:admin.firestore.FieldValue.increment(-1)},{merge:true});tx.set(db().collection('users').doc(target),{followersCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}
     else{tx.create(mine,{phone:target,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(theirs,{phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(db().collection('users').doc(phone),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});tx.set(db().collection('users').doc(target),{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});following=true;}
-  }); res.json({following});
+  }); if(following){const actorSnap=await db().collection('users').doc(phone).get(),actor=actorSnap.data()||{};await createNotification({recipientId:target,actorId:phone,type:'follow',body:`${actor.name||actor.username||phone} followed you.`}).catch(e=>console.error('[notifications] follow:',e.message));} res.json({following});
 }));
 
 // Authenticated profile social graph endpoints. The caller may follow/unfollow only
