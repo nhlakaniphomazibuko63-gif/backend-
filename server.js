@@ -33,6 +33,7 @@ const businessPaymentModule=require('./src/routes/business-payments');
 const subscriptionModule=require('./src/routes/subscriptions');
 const callsModule=require('./src/routes/calls');
 const offlineRoutes=require('./src/routes/offline');
+const notificationRoutes=require('./src/routes/notifications');
 const premiumModule=require('./src/routes/premium');
 
 const app=express();app.set('trust proxy',1);app.disable('x-powered-by');
@@ -75,6 +76,7 @@ app.post('/api/payments/payfast/itn',asyncRoute(async(req,res)=>{
 }));
 app.use('/api/calls',requireFirebaseUser,callsModule.router);
 app.use('/api/offline',requireFirebaseUser,offlineRoutes);
+app.use('/api/notifications',requireFirebaseUser,notificationRoutes);
 app.use('/api/payments',requireFirebaseUser,paymentRoutes);
 app.use('/api/reels',requireFirebaseUser,commentRoutes);
 app.use('/api/search',requireFirebaseUser,searchRoutes);
