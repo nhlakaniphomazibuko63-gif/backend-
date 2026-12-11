@@ -40,12 +40,19 @@ app.use(helmet({crossOriginResourcePolicy:{policy:'cross-origin'}}));
 // Keep production origins from APP_ORIGIN and explicitly allow local VS Code Live Server.
 // Do not use a wildcard: Firestore-backed APIs remain protected by Firebase authentication.
 const configuredOrigins=String(process.env.APP_ORIGIN||'https://nt-1-mu.vercel.app').split(',').map(v=>v.trim()).filter(Boolean);
-const localDevOrigins=['http://127.0.0.1:5500','http://localhost:5500'];
-const origins=[...new Set([...configuredOrigins,...localDevOrigins])];
+const origins=new Set(configuredOrigins);
+// Permit VS Code Live Server on localhost/127.0.0.1 regardless of its selected port.
+// Requests still require a verified Firebase ID token on protected API routes.
+function isLocalDevOrigin(origin){
+ try{
+  const u=new URL(origin);
+  return u.protocol==='http:' && (u.hostname==='localhost'||u.hostname==='127.0.0.1');
+ }catch{return false;}
+}
 app.use(cors({origin(origin,cb){
- if(!origin||origins.includes('*')||origins.includes(origin))return cb(null,true);
+ if(!origin||origins.has('*')||origins.has(origin)||isLocalDevOrigin(origin))return cb(null,true);
  console.warn(`[NT CORS] Blocked origin: ${origin}`);
- return cb(null,false);
+ const err=new Error(`Origin not allowed by NT API CORS: ${origin}`);err.status=403;return cb(err);
 },methods:['GET','POST','PUT','PATCH','DELETE','OPTIONS'],allowedHeaders:['Content-Type','Authorization','Range','X-NT-Selar-Hook-Token'],exposedHeaders:['Content-Range','Accept-Ranges','Content-Disposition'],maxAge:86400,optionsSuccessStatus:204}));
 app.use(express.urlencoded({extended:false,limit:'100kb'}));app.use(express.json({limit:'1mb',verify:(req,res,buf)=>{req.rawBody=Buffer.from(buf);}}));
 const authLimiter=rateLimit({windowMs:Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS||900000),max:Number(process.env.AUTH_RATE_LIMIT_MAX||12),standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Please wait and try again.'}});
