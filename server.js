@@ -40,27 +40,18 @@ app.use(helmet({crossOriginResourcePolicy:{policy:'cross-origin'}}));
 // Keep production origins from APP_ORIGIN and explicitly allow local VS Code Live Server.
 // Do not use a wildcard: Firestore-backed APIs remain protected by Firebase authentication.
 const configuredOrigins=String(process.env.APP_ORIGIN||'https://nt-1-mu.vercel.app').split(',').map(v=>v.trim()).filter(Boolean);
-const origins=new Set(configuredOrigins);
-// Permit VS Code Live Server on localhost/127.0.0.1 regardless of its selected port.
-// Requests still require a verified Firebase ID token on protected API routes.
-function isLocalDevOrigin(origin){
- try{
-  const u=new URL(origin);
-  return u.protocol==='http:' && (u.hostname==='localhost'||u.hostname==='127.0.0.1');
- }catch{return false;}
-}
-const corsOptions={origin(origin,cb){
- if(!origin||origins.has('*')||origins.has(origin)||isLocalDevOrigin(origin))return cb(null,true);
+const localDevOrigins=['http://127.0.0.1:5500','http://localhost:5500'];
+const origins=[...new Set([...configuredOrigins,...localDevOrigins])];
+app.use(cors({origin(origin,cb){
+ if(!origin||origins.includes('*')||origins.includes(origin))return cb(null,true);
  console.warn(`[NT CORS] Blocked origin: ${origin}`);
- const err=new Error(`Origin not allowed by NT API CORS: ${origin}`);err.status=403;return cb(err);
-},methods:['GET','POST','PUT','PATCH','DELETE','OPTIONS'],allowedHeaders:['Authorization','Content-Type','cache-control','pragma','x-requested-with','Range','X-NT-Selar-Hook-Token'],exposedHeaders:['Content-Range','Accept-Ranges','Content-Disposition'],maxAge:86400,optionsSuccessStatus:204};
-// Apply CORS before every API route and explicitly answer every API preflight.
-// Header names are listed exactly as requested by the browser preflight.
-app.use(cors(corsOptions));
-app.options('/api/*',cors(corsOptions));
+ return cb(null,false);
+},methods:['GET','POST','PUT','PATCH','DELETE','OPTIONS'],allowedHeaders:['Content-Type','Authorization','Range','X-NT-Selar-Hook-Token'],exposedHeaders:['Content-Range','Accept-Ranges','Content-Disposition'],maxAge:86400,optionsSuccessStatus:204}));
 app.use(express.urlencoded({extended:false,limit:'100kb'}));app.use(express.json({limit:'1mb',verify:(req,res,buf)=>{req.rawBody=Buffer.from(buf);}}));
 const authLimiter=rateLimit({windowMs:Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS||900000),max:Number(process.env.AUTH_RATE_LIMIT_MAX||12),standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Please wait and try again.'}});
 app.get('/health',(_req,res)=>res.json({ok:true,service:'nt-technologies-api',project:process.env.FIREBASE_PROJECT_ID||'n-technologies-d88d0',time:new Date().toISOString()}));
+// Deployment fingerprint: verify the exact code revision serving this API.
+app.get('/api/version',(_req,res)=>res.set('Cache-Control','no-store').json({version:'only-me-fix-v2'}));
 app.post('/api/premium/selar/webhook',asyncRoute(premiumModule.handleSelarWebhook));
 app.use('/api/auth/login',authLimiter);app.use('/api/auth/signup',authLimiter);app.use('/api/auth/forgot-pin',authLimiter);app.use('/api/auth',authRoutes);
 
