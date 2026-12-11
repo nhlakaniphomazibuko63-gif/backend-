@@ -3,6 +3,7 @@ const express = require('express');
 const { getDb, admin } = require('../lib/firebase');
 const { httpError, normPhone, asyncRoute } = require('../lib/http');
 const router = express.Router();
+const {createNotification}=require('../lib/notifications');
 const db = () => getDb();
 function variants(p){const n=normPhone(p);if(!n)return [];const local=n.startsWith('27')?'0'+n.slice(2):n;return [...new Set([n,local,'+'+n])];}
 async function hasEdge(owner,col,target){const snaps=await Promise.all(variants(target).map(v=>db().collection('users').doc(owner).collection(col).doc(v).get()));return snaps.some(x=>x.exists);}
@@ -81,7 +82,7 @@ async function setFollow(req,res,following){
     const [edge,reverse]=await Promise.all([tx.get(mine),tx.get(theirs)]);
     if(following){if(!edge.exists)tx.set(mine,{phone:target,createdAt:admin.firestore.FieldValue.serverTimestamp()});if(!reverse.exists)tx.set(theirs,{phone:me,createdAt:admin.firestore.FieldValue.serverTimestamp()});if(!edge.exists)tx.set(db().collection('users').doc(me),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});if(!reverse.exists)tx.set(targetSnap.ref,{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});}
     else{if(edge.exists)tx.delete(mine);if(reverse.exists)tx.delete(theirs);if(edge.exists)tx.set(db().collection('users').doc(me),{followingCount:admin.firestore.FieldValue.increment(-1)},{merge:true});if(reverse.exists)tx.set(targetSnap.ref,{followersCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}
-  });res.json({ok:true,following});
+  });if(following){const meSnap=await db().collection('users').doc(me).get();const mu=meSnap.data()||{};await createNotification({recipientId:target,actorId:me,type:'follow',body:`${mu.name||mu.username||me} followed you.`}).catch(e=>console.error('[notifications] follow:',e.message));}res.json({ok:true,following});
 }
 router.post('/users/:id/follow',asyncRoute((req,res)=>setFollow(req,res,true)));
 router.post('/users/:id/unfollow',asyncRoute((req,res)=>setFollow(req,res,false)));
@@ -112,7 +113,7 @@ async function toggleSubcollection(req,res,kind,countField) {
     const userEdge=db().collection('users').doc(req.user.phone).collection(kind==='likes'?'likedReels':'savedReels').doc(reelId);
     if(e.exists){tx.delete(edge);tx.delete(userEdge);tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(-1)},{merge:true});}
     else{tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(userEdge,{reelId, [kind==='likes'?'likedAt':'savedAt']:admin.firestore.FieldValue.serverTimestamp()});tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;}
-  }); res.json({active});
+  });if(active&&kind==='likes'){const post=initial.data()||{},owner=normPhone(post.userId||post.userPhone||post.authorId||post.ownerPhone);await createNotification({recipientId:owner,actorId:req.user.phone,type:'like',reelId,reel:post,body:'liked your video'}).catch(e=>console.error('[notifications] like:',e.message));} res.json({active});
 }
 router.post('/reels/:reelId/view',asyncRoute(async(req,res)=>{
  const reelId=String(req.params.reelId||''),viewer=req.user.phone,ref=db().collection('reels').doc(reelId),edge=ref.collection('views').doc(viewer),watchSeconds=Math.min(3600,Math.max(0,Number(req.body.watchSeconds)||0)),source=String(req.body.source||'feed').slice(0,30);
