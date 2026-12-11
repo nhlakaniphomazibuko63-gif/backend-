@@ -49,11 +49,15 @@ function isLocalDevOrigin(origin){
   return u.protocol==='http:' && (u.hostname==='localhost'||u.hostname==='127.0.0.1');
  }catch{return false;}
 }
-app.use(cors({origin(origin,cb){
+const corsOptions={origin(origin,cb){
  if(!origin||origins.has('*')||origins.has(origin)||isLocalDevOrigin(origin))return cb(null,true);
  console.warn(`[NT CORS] Blocked origin: ${origin}`);
  const err=new Error(`Origin not allowed by NT API CORS: ${origin}`);err.status=403;return cb(err);
-},methods:['GET','POST','PUT','PATCH','DELETE','OPTIONS'],allowedHeaders:['Content-Type','Authorization','authorization','Range','X-NT-Selar-Hook-Token'],exposedHeaders:['Content-Range','Accept-Ranges','Content-Disposition'],maxAge:86400,optionsSuccessStatus:204}));
+},methods:['GET','POST','PUT','PATCH','DELETE','OPTIONS'],allowedHeaders:['Authorization','Content-Type','cache-control','pragma','x-requested-with','Range','X-NT-Selar-Hook-Token'],exposedHeaders:['Content-Range','Accept-Ranges','Content-Disposition'],maxAge:86400,optionsSuccessStatus:204};
+// Apply CORS before every API route and explicitly answer every API preflight.
+// Header names are listed exactly as requested by the browser preflight.
+app.use(cors(corsOptions));
+app.options('/api/*',cors(corsOptions));
 app.use(express.urlencoded({extended:false,limit:'100kb'}));app.use(express.json({limit:'1mb',verify:(req,res,buf)=>{req.rawBody=Buffer.from(buf);}}));
 const authLimiter=rateLimit({windowMs:Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS||900000),max:Number(process.env.AUTH_RATE_LIMIT_MAX||12),standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Please wait and try again.'}});
 app.get('/health',(_req,res)=>res.json({ok:true,service:'nt-technologies-api',project:process.env.FIREBASE_PROJECT_ID||'n-technologies-d88d0',time:new Date().toISOString()}));
