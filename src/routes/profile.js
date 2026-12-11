@@ -7,6 +7,52 @@ const db=()=>getDb();
 const phone=req=>req.user.phone;
 const ts=()=>admin.firestore.FieldValue.serverTimestamp();
 const clean=(v,n=300)=>String(v??'').trim().slice(0,n);
+
+// Authenticated profile read/update. Firestore access stays on the Admin SDK;
+// the phone identity comes only from the verified Firebase ID token.
+router.get('/me',asyncRoute(async(req,res)=>{
+  const ref=ownedUser(req);
+  const snap=await ref.get();
+  if(!snap.exists)throw httpError(404,'Your profile was not found.','profile_not_found');
+  const d=snap.data()||{};
+  res.set('Cache-Control','no-store');
+  res.json({profile:{
+    name:clean(d.name||d.displayName,80),
+    username:clean(d.username,30).replace(/^@/,''),
+    bio:clean(d.bio||d.about,500),
+    about:clean(d.about||d.bio,500),
+    link:clean(d.link||d.website,500),
+    website:clean(d.website||d.link,500),
+    photo:clean(d.photo||d.photoURL,2000),
+    photoURL:clean(d.photoURL||d.photo,2000)
+  }});
+}));
+router.put('/me',asyncRoute(async(req,res)=>{
+  const ref=ownedUser(req);
+  const snap=await ref.get();
+  if(!snap.exists)throw httpError(404,'Your profile was not found.','profile_not_found');
+  const body=req.body||{};
+  const name=clean(body.name,80);
+  const username=clean(body.username,30).replace(/^@/,'');
+  const bio=clean(body.bio,500);
+  const link=clean(body.link,500);
+  if(!name)throw httpError(400,'Name is required.','invalid_profile');
+  if(username&&!/^[a-zA-Z0-9._]{2,30}$/.test(username))throw httpError(400,'Username must be 2–30 characters using letters, numbers, dots or underscores.','invalid_username');
+  for(const value of [link,clean(body.photo,2000)]){
+    if(value){let parsed;try{parsed=new URL(value);}catch{throw httpError(400,'Profile links must be valid URLs.','invalid_profile_url');}
+      if(!['https:','http:'].includes(parsed.protocol))throw httpError(400,'Profile links must use HTTP or HTTPS.','invalid_profile_url');}
+  }
+  const patch={name,username,bio,about:bio,link,website:link,profileUpdatedAt:ts()};
+  // An empty photo field means "keep the existing photo", never erase it.
+  const photo=clean(body.photo,2000);
+  if(photo){patch.photo=photo;patch.photoURL=photo;}
+  await ref.set(patch,{merge:true});
+  const latest=await ref.get(),d=latest.data()||{};
+  const profile={name:clean(d.name||d.displayName,80),username:clean(d.username,30).replace(/^@/,''),bio:clean(d.bio||d.about,500),about:clean(d.about||d.bio,500),link:clean(d.link||d.website,500),website:clean(d.website||d.link,500),photo:clean(d.photo||d.photoURL,2000),photoURL:clean(d.photoURL||d.photo,2000)};
+  res.set('Cache-Control','no-store');
+  res.json({ok:true,profile});
+}));
+
 async function visibleTo(viewer,reel){const owner=normPhone(reel.userId||reel.userPhone);if(viewer===owner)return true;const p=String(reel.privacy||'public').toLowerCase();if(p==='public')return true;if(['private','only_me','only-me'].includes(p))return false;if(['followers','followers_only'].includes(p))return (await db().collection('users').doc(owner).collection('followers').doc(viewer).get()).exists;if(['friends','friends_only'].includes(p)){const [a,b]=await Promise.all([db().collection('users').doc(viewer).collection('contacts').doc(owner).get(),db().collection('users').doc(owner).collection('contacts').doc(viewer).get()]);return a.exists&&b.exists;}return false;}
 function ownedUser(req){return db().collection('users').doc(phone(req));}
 // Drafts: every operation is scoped to the verified Firebase phone identity.
