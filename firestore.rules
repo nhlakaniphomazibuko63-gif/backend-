@@ -12,8 +12,13 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/users/$(myPhone())/contacts/$(owner))
         && exists(/databases/$(database)/documents/users/$(owner)/contacts/$(myPhone()));
     }
+    function accountAllowsReel(data) {
+      let owner = data.userId is string ? data.userId : (data.userPhone is string ? data.userPhone : data.authorId);
+      return owner == myPhone() || !exists(/databases/$(database)/documents/users/$(owner)) || get(/databases/$(database)/documents/users/$(owner)).data.privateAccount != true || followingOwner(owner);
+    }
     function canReadReel(data) {
-      return data.privacy == 'public'
+      return accountAllowsReel(data) && (
+        data.privacy == 'public'
         || ownerOf(data)
         || (data.privacy == 'followers' && data.userId is string && followingOwner(data.userId))
         || (data.privacy == 'friends' && data.userId is string && friendsWith(data.userId))
@@ -23,7 +28,8 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/users/$(data.userId)/contacts/$(myPhone()))
           && !(data.excludedUserIds is list && data.excludedUserIds.hasAny([myPhone()])))
         || (data.privacy == 'friends_except' && data.userId is string && friendsWith(data.userId)
-          && !(data.excludedUserIds is list && data.excludedUserIds.hasAny([myPhone()])));
+          && !(data.excludedUserIds is list && data.excludedUserIds.hasAny([myPhone()])))
+      );
     }
 
     // Existing phone-number document IDs are retained. Public profile fields can be read by signed-in users.
