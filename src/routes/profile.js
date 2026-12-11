@@ -84,7 +84,11 @@ router.put('/me',asyncRoute(async(req,res)=>{
   res.json({ok:true,profile});
 }));
 
-async function visibleTo(viewer,reel){const owner=normPhone(reel.userId||reel.userPhone);if(viewer===owner)return true;const p=String(reel.privacy||'public').toLowerCase();if(p==='public')return true;if(['private','only_me','only-me'].includes(p))return false;if(['followers','followers_only'].includes(p))return (await db().collection('users').doc(owner).collection('followers').doc(viewer).get()).exists;if(['friends','friends_only'].includes(p)){const [a,b]=await Promise.all([db().collection('users').doc(viewer).collection('contacts').doc(owner).get(),db().collection('users').doc(owner).collection('contacts').doc(viewer).get()]);return a.exists&&b.exists;}return false;}
+async function visibleTo(viewer,reel,viewerUid=''){
+ const owner=normPhone(reel.userId||reel.userPhone||reel.ownerPhone),ownerUid=String(reel.ownerId||reel.uid||'');
+ if((viewerUid&&ownerUid&&viewerUid===ownerUid)||(owner&&viewer===owner))return true;
+ const vis=String(reel.visibility||'').toLowerCase().replace(/[ -]/g,'_');if(vis==='only_me'||vis==='private')return false;
+ const p=vis==='friends'?'friends':String(reel.privacy||'public').toLowerCase();if(p==='public')return true;if(['private','only_me','only-me'].includes(p))return false;if(['followers','followers_only'].includes(p))return (await db().collection('users').doc(owner).collection('followers').doc(viewer).get()).exists;if(['friends','friends_only'].includes(p)){const [a,b]=await Promise.all([db().collection('users').doc(viewer).collection('contacts').doc(owner).get(),db().collection('users').doc(owner).collection('contacts').doc(viewer).get()]);return a.exists&&b.exists;}return false;}
 function ownedUser(req){return db().collection('users').doc(phone(req));}
 
 // Read and update the signed-in user's own profile using the Firebase Admin SDK.

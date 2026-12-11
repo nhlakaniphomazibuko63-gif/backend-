@@ -12,9 +12,14 @@ async function hasEdge(owner,collection,person){
  for(const id of a){for(const peer of b){const snap=await db().collection('users').doc(id).collection(collection).doc(peer).get();if(snap.exists)return true;}}
  return false;
 }
-async function canViewerRead(viewer,item){
- const owner=normPhone(item.userId||item.userPhone||'');if(!owner)return false;if(owner===viewer)return true;
- const privacy=String(item.privacy||'public').toLowerCase();
+async function canViewerRead(viewer,item,viewerUid=''){
+ const owner=normPhone(item.userId||item.userPhone||item.ownerPhone||'');
+ const ownerUid=String(item.ownerId||item.uid||'');
+ const isOwner=!!((viewerUid&&ownerUid&&viewerUid===ownerUid)||(owner&&owner===viewer));
+ if(isOwner)return true;
+ const visibility=String(item.visibility||'').toLowerCase().replace(/[ -]/g,'_');
+ if(visibility==='only_me'||visibility==='private')return false;
+ const privacy=visibility==='friends'?'friends':String(item.privacy||'public').toLowerCase();
  if(['public','everyone'].includes(privacy))return true;
  if(['private','only_me','only-me'].includes(privacy))return false;
  if(privacy==='followers'||privacy==='followers_only')return hasEdge(owner,'followers',viewer);
@@ -37,17 +42,39 @@ function cloudinaryDestroy(publicId,resourceType){return new Promise((resolve,re
 // Authenticated, privacy-filtered feed. The browser never performs an unrestricted
 // collection read against mixed-publicity Reels, which Firestore rules correctly deny.
 router.get('/feed-v2',asyncRoute(async(req,res)=>{
- const viewer=req.user.phone,limit=Math.min(40,Math.max(1,Number(req.query.limit)||24)),cursor=String(req.query.cursor||'').slice(0,160);
+ const viewer=req.user.phone,viewerUid=req.user.uid,limit=Math.min(40,Math.max(1,Number(req.query.limit)||24)),cursor=String(req.query.cursor||'').slice(0,160);
  let cursorSnap=null;if(cursor){cursorSnap=await db().collection('reels').doc(cursor).get();if(!cursorSnap.exists)cursorSnap=null;}
  const items=[];let last=null,hasMore=false,loops=0;
- while(items.length<limit&&loops++<8){let q=db().collection('reels').orderBy('createdAt','desc').limit(100);if(cursorSnap)q=q.startAfter(cursorSnap);const snap=await q.get();if(snap.empty)break;let filled=false;for(const doc of snap.docs){last=doc;const item=doc.data()||{};if(!item.deleted&&item.hidden!==true&&await canViewerRead(viewer,item)){const created=item.createdAt?.toDate?.().toISOString?.()||item.createdAt||null;items.push({id:doc.id,...item,createdAt:created});if(items.length>=limit){filled=true;break;}}}if(last)cursorSnap=last;if(filled){hasMore=true;break;}if(snap.size<100){hasMore=false;break;}hasMore=true;
+ while(items.length<limit&&loops++<8){let q=db().collection('reels').orderBy('createdAt','desc').limit(100);if(cursorSnap)q=q.startAfter(cursorSnap);const snap=await q.get();if(snap.empty)break;let filled=false;for(const doc of snap.docs){last=doc;const item=doc.data()||{};if(!item.deleted&&item.hidden!==true&&await canViewerRead(viewer,item,viewerUid)){const created=item.createdAt?.toDate?.().toISOString?.()||item.createdAt||null;items.push({id:doc.id,...item,createdAt:created});if(items.length>=limit){filled=true;break;}}}if(last)cursorSnap=last;if(filled){hasMore=true;break;}if(snap.size<100){hasMore=false;break;}hasMore=true;
  }
  // Legacy posts without createdAt are excluded by orderBy. If the first ordered
  // page is empty, make one bounded compatibility pass for those older records.
- if(!items.length&&!cursor){const legacy=await db().collection('reels').limit(500).get();for(const doc of legacy.docs){const item=doc.data()||{};if(item.createdAt||item.deleted||item.hidden===true||!await canViewerRead(viewer,item))continue;items.push({id:doc.id,...item,createdAt:null});if(items.length>=limit)break;}}
+ if(!items.length&&!cursor){const legacy=await db().collection('reels').limit(500).get();for(const doc of legacy.docs){const item=doc.data()||{};if(item.createdAt||item.deleted||item.hidden===true||!await canViewerRead(viewer,item,viewerUid))continue;items.push({id:doc.id,...item,createdAt:null});if(items.length>=limit)break;}}
  res.set('Cache-Control','no-store');res.json({items,nextCursor:hasMore&&last?last.id:null});
 }));
 
+// Compatibility feed endpoint; privacy is filtered server-side before any post is returned.
+router.get('/',asyncRoute(async(req,res)=>{
+ const viewer=req.user.phone,viewerUid=req.user.uid,limit=Math.min(100,Math.max(1,Number(req.query.limit)||40));
+ const snap=await db().collection('reels').orderBy('createdAt','desc').limit(500).get(),items=[];
+ for(const doc of snap.docs){const item=doc.data()||{};if(item.deleted||item.hidden===true)continue;if(await canViewerRead(viewer,item,viewerUid))items.push({id:doc.id,...item});if(items.length>=limit)break;}
+ res.set('Cache-Control','no-store');res.json({items});
+}));
+router.patch('/:reelId/visibility',asyncRoute(async(req,res)=>{
+ const id=String(req.params.reelId||'').slice(0,160),ref=db().collection('reels').doc(id),snap=await ref.get();
+ if(!snap.exists)throw httpError(404,'Reel not found.');
+ const current=snap.data()||{},isOwner=(String(current.ownerId||'')===String(req.user.uid))||(normPhone(current.userId||current.userPhone||current.ownerPhone)===req.user.phone);
+ if(!isOwner)throw httpError(403,'You can only change visibility of your own post.');
+ const raw=String(req.body.visibility||'').toLowerCase().replace(/[ -]/g,'_');
+ const map={public:{visibility:'public',privacy:'public'},friends:{visibility:'friends',privacy:'friends'},only_me:{visibility:'only_me',privacy:'private'}};
+ if(!map[raw])throw httpError(400,'Visibility must be public, friends, or only_me.');
+ const patch={...map[raw],ownerId:req.user.uid,ownerPhone:req.user.phone,updatedAt:admin.firestore.FieldValue.serverTimestamp()};
+ for(const key of ['commentPermission','allowReuse','allowDownload','allowDuet'])if(Object.prototype.hasOwnProperty.call(req.body,key)){
+  if(key==='commentPermission'){const v=String(req.body[key]).toLowerCase();if(!['everyone','friends','no one','no_one'].includes(v))throw httpError(400,'Invalid comment permission.');patch[key]=v==='no_one'?'No one':v==='no one'?'No one':v==='friends'?'Friends':'Everyone';}
+  else patch[key]=!!req.body[key];
+ }
+ await ref.set(patch,{merge:true});res.set('Cache-Control','no-store');res.json({ok:true,id,post:{...current,...patch}});
+}));
 router.post('/',asyncRoute(async(req,res)=>{
  const title=String(req.body.title||req.body.text||'').trim().slice(0,2200);
  const requested=String(req.body.type||'video').toLowerCase();
@@ -60,7 +87,8 @@ router.post('/',asyncRoute(async(req,res)=>{
  if(media){let u;try{u=new URL(media);}catch{throw httpError(400,'Invalid media URL.');}if(u.protocol!=='https:'||u.hostname!=='res.cloudinary.com'||!u.pathname.includes('/lryyirgk/'))throw httpError(400,'Media URL must belong to your configured Cloudinary cloud.');}
  const excludedUserIds=[...new Set((Array.isArray(req.body.excludedUserIds)?req.body.excludedUserIds:[]).map(normPhone).filter(Boolean))].slice(0,200);
  const user=await db().collection('users').doc(req.user.phone).get();
- const data={type,title,text:title,media,privacy,excludedUserIds,userId:req.user.phone,userPhone:req.user.phone,user:String(user.data()?.name||req.user.phone),userPhoto:String(user.data()?.photo||user.data()?.photoURL||''),createdAt:admin.firestore.FieldValue.serverTimestamp(),likes:0,likesCount:0,commentsCount:0,savesCount:0,sharesCount:0,giftsCount:0,viewsCount:0,soundUses:req.body.soundId?1:0};
+ const visibility=privacy==='private'?'only_me':privacy.startsWith('friends')?'friends':'public';
+  const data={type,title,text:title,media,privacy,visibility,ownerId:req.user.uid,ownerPhone:req.user.phone,excludedUserIds,userId:req.user.phone,userPhone:req.user.phone,user:String(user.data()?.name||req.user.phone),userPhoto:String(user.data()?.photo||user.data()?.photoURL||''),createdAt:admin.firestore.FieldValue.serverTimestamp(),likes:0,likesCount:0,commentsCount:0,savesCount:0,sharesCount:0,giftsCount:0,viewsCount:0,soundUses:req.body.soundId?1:0};
  if(type==='photo')data.imageUrl=media;if(type==='video')data.videoUrl=media;
  for(const key of ['contentType','mediaKind','cloudinaryPublicId','cloudinaryResourceType','originalFileName','sound','soundId','soundUrl','backgroundColor'])if(req.body[key]!==undefined)data[key]=String(req.body[key]).slice(0,1000);
  const ref=await db().collection('reels').add(data);console.log(`Reel saved to reels/${ref.id} by ${req.user.phone}, privacy=${privacy}`);res.status(201).json({id:ref.id,...data});
