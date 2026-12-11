@@ -102,18 +102,41 @@ app.use('/api/chats',requireFirebaseUser,chatRoutes);
 app.get('/payment-return',(_req,res)=>res.status(200).send('<!doctype html><meta name="viewport" content="width=device-width"><title>NT Technologies</title><h2>Payment return received</h2><p>Your coins are added only after PayFast confirms the transaction. Return to NT Technologies.</p>'));
 app.get('/payment-cancel',(_req,res)=>res.status(200).send('<!doctype html><meta name="viewport" content="width=device-width"><title>NT Technologies</title><h2>Payment cancelled</h2><p>No coins were added. Return to NT Technologies.</p>'));
 app.use((req,res)=>res.status(404).json({error:'Route not found',path:req.path}));
-app.use((err,_req,res,_next)=>{console.error('[NT API]',err);const status=Number(err.status)||500;res.status(status).json({error:status>=500?'Server error':err.message,code:err.code||'server_error'});});
+function isFirestoreQuotaError(err){const code=String(err?.code??'').toUpperCase();const message=String(err?.message||err?.details||'').toLowerCase();return code==='8'||code==='RESOURCE_EXHAUSTED'||code==='GRPC_STATUS_RESOURCE_EXHAUSTED'||message.includes('quota exceeded')||message.includes('resource_exhausted');}
+app.use((err,_req,res,_next)=>{console.error('[NT API]',err);if(isFirestoreQuotaError(err))return res.status(503).set('Retry-After','300').json({error:'Quota exceeded, try later',code:'firestore_quota_exceeded'});const status=Number(err.status)||500;res.status(status).json({error:status>=500?'Server error':err.message,code:err.code||'server_error'});});
 const port=Number(process.env.PORT||3000);
 const payfastMissing=['PAYFAST_MERCHANT_ID','PAYFAST_MERCHANT_KEY','PAYFAST_PASSPHRASE'].filter(k=>!String(process.env[k]||'').trim());
 console.log(`[NT PayFast] mode=${process.env.PAYFAST_SANDBOX !== 'false' ? 'sandbox' : 'production'}; configured=${payfastMissing.length===0}; missing=${payfastMissing.length?payfastMissing.join(','):'none'}`);
+// Shared maintenance-job circuit breaker: a Firestore quota error pauses every
+// scheduled Firestore maintenance task instead of letting independent intervals retry.
+let ntQuotaBlockedUntil=0,ntQuotaBackoffMs=5*60*1000;
+const ntMaintenanceRunning=new Set();
+function runMaintenanceJob(name,job){
+ if(Date.now()<ntQuotaBlockedUntil||ntMaintenanceRunning.has(name))return;
+ ntMaintenanceRunning.add(name);
+ Promise.resolve().then(job).then(()=>{if(ntQuotaBlockedUntil&&Date.now()>=ntQuotaBlockedUntil){ntQuotaBlockedUntil=0;ntQuotaBackoffMs=5*60*1000;}}).catch(err=>{
+  if(isFirestoreQuotaError(err)){
+   ntQuotaBlockedUntil=Date.now()+ntQuotaBackoffMs;
+   console.error(`[NT Maintenance] Firestore quota exceeded; pausing scheduled reads/writes for ${Math.round(ntQuotaBackoffMs/60000)} minute(s).`);
+   ntQuotaBackoffMs=Math.min(ntQuotaBackoffMs*2,30*60*1000);
+  }else console.error(`[NT Maintenance] ${name}:`,err?.message||err);
+ }).finally(()=>ntMaintenanceRunning.delete(name));
+}
 try{initFirebase();
- // Server-side expiry for Live Location sessions (10-second sweep; coordinates are deleted on expiry).
- setInterval(async()=>{try{const count=await liveLocationRoutes.expireLiveLocationSessions();if(count)console.log(`[NT Live Location] Expired ${count} session(s).`);}catch(e){console.error('[NT Live Location] Expiry cleanup:',e.message);}},10000).unref?.();
- // Server-side Live heartbeat expiry: close broadcasts whose host stopped heartbeating for 60 seconds.
- setInterval(async()=>{try{const now=Date.now(),snap=await getDb().collection('reels').where('status','==','live').limit(500).get();for(const d of snap.docs){const x=d.data()||{};if(x.type!=='live')continue;const hb=Number(x.lastHeartbeatAtMs||0)||(x.heartbeatAt?.toMillis?.()||0),started=x.startedAt?.toMillis?.()||Date.parse(x.startedAt)||0;const last=hb||started;if(last&&now-last>60000){const endedAt=new Date().toISOString();await Promise.all([d.ref.set({status:'ended',endedAt,viewerCount:0,viewersCount:0,autoEnded:true,autoEndedReason:'heartbeat_timeout'},{merge:true}),getDb().collection('lives').doc(d.id).set({status:'ended',endedAt,viewerCount:0,viewersCount:0,autoEnded:true,autoEndedReason:'heartbeat_timeout'},{merge:true})]);}}}catch(e){console.error('[NT Live] Auto-end sweep:',e.message);}},10000).unref?.();
- // Server-side scheduled call push delivery; works independently of the browser while Render is running.
- setInterval(async()=>{try{const n=await callsModule.processScheduledCalls();if(n)console.log(`[NT Calls] Delivered ${n} scheduled reminder(s).`);}catch(e){console.error('[NT Calls] Schedule sweep:',e.message);}},10000).unref?.();
- setInterval(async()=>{try{const n=await callsModule.processStaleCalls();if(n)console.log(`[NT Calls] Marked ${n} unanswered call(s) missed.`);}catch(e){console.error('[NT Calls] Missed-call sweep:',e.message);}},10000).unref?.();
- // Server-side cleanup for real disappearing group messages (runs once per minute).
- setInterval(async()=>{try{const expired=await getDb().collectionGroup('messages').where('expiresAt','<=',admin.firestore.Timestamp.now()).limit(200).get();if(expired.empty)return;const batch=getDb().batch();expired.docs.forEach(d=>batch.delete(d.ref));await batch.commit();console.log(`[NT Groups] Expired ${expired.size} disappearing messages.`);}catch(e){console.error('[NT Groups] Expiry cleanup:',e.message);}},60000).unref?.();
+ // Live Location expiry: reduced from every 10 seconds to once per minute.
+ setInterval(()=>runMaintenanceJob('live-location-expiry',async()=>{const count=await liveLocationRoutes.expireLiveLocationSessions();if(count)console.log(`[NT Live Location] Expired ${count} session(s).`);}),60000).unref?.();
+ // Live heartbeat auto-end: at most once every 5 minutes, with a small bounded query.
+ // A quota error activates the shared backoff above; no tight retry loop is possible.
+ setInterval(()=>runMaintenanceJob('live-auto-end',async()=>{
+  const now=Date.now(),snap=await getDb().collection('reels').where('status','==','live').limit(100).get();
+  for(const d of snap.docs){const x=d.data()||{};if(x.type!=='live')continue;const hb=Number(x.lastHeartbeatAtMs||0)||(x.heartbeatAt?.toMillis?.()||0),started=x.startedAt?.toMillis?.()||Date.parse(x.startedAt)||0,last=hb||started;
+   if(last&&now-last>60000){const endedAt=new Date().toISOString();await Promise.all([d.ref.set({status:'ended',endedAt,viewerCount:0,viewersCount:0,autoEnded:true,autoEndedReason:'heartbeat_timeout'},{merge:true}),getDb().collection('lives').doc(d.id).set({status:'ended',endedAt,viewerCount:0,viewersCount:0,autoEnded:true,autoEndedReason:'heartbeat_timeout'},{merge:true})]);}
+  }
+ }),5*60*1000).unref?.();
+ // Scheduled call reminders: check every 30 seconds rather than every 10 seconds.
+ setInterval(()=>runMaintenanceJob('scheduled-call-reminders',async()=>{const n=await callsModule.processScheduledCalls();if(n)console.log(`[NT Calls] Delivered ${n} scheduled reminder(s).`);}),30000).unref?.();
+ // Missed-call cleanup: check every 30 seconds and share the quota circuit breaker.
+ setInterval(()=>runMaintenanceJob('stale-calls',async()=>{const n=await callsModule.processStaleCalls();if(n)console.log(`[NT Calls] Marked ${n} unanswered call(s) missed.`);}),30000).unref?.();
+ // Disappearing group-message cleanup: reduced from every minute to every 5 minutes.
+ setInterval(()=>runMaintenanceJob('expired-group-messages',async()=>{const expired=await getDb().collectionGroup('messages').where('expiresAt','<=',admin.firestore.Timestamp.now()).limit(100).get();if(expired.empty)return;const batch=getDb().batch();expired.docs.forEach(d=>batch.delete(d.ref));await batch.commit();console.log(`[NT Groups] Expired ${expired.size} disappearing messages.`);}),5*60*1000).unref?.();
  app.listen(port,'0.0.0.0',()=>console.log(`NT Technologies API listening on ${port}`));}catch(e){console.error('Startup failed:',e.message);process.exit(1);}
