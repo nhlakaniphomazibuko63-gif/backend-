@@ -13,6 +13,8 @@ function pushMessage(type,actorName,body){
   if(type==='like') return `${actor} liked your video`;
   if(type==='comment') return `${actor} ${clean(body,240)||'commented on your video'}`.replace(/^.*commented:/,`${actor} commented:`);
   if(type==='follow') return `${actor} followed you`;
+  if(type==='follow_request') return `${actor} requested to follow you`;
+  if(type==='follow_accepted') return `${actor} accepted your follow request`;
   return `${actor} sent you a notification`;
 }
 async function sendNotificationPush(recipient,notification){
