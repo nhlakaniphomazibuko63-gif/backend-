@@ -55,6 +55,29 @@ router.put('/me',asyncRoute(async(req,res)=>{
 
 async function visibleTo(viewer,reel){const owner=normPhone(reel.userId||reel.userPhone);if(viewer===owner)return true;const p=String(reel.privacy||'public').toLowerCase();if(p==='public')return true;if(['private','only_me','only-me'].includes(p))return false;if(['followers','followers_only'].includes(p))return (await db().collection('users').doc(owner).collection('followers').doc(viewer).get()).exists;if(['friends','friends_only'].includes(p)){const [a,b]=await Promise.all([db().collection('users').doc(viewer).collection('contacts').doc(owner).get(),db().collection('users').doc(owner).collection('contacts').doc(viewer).get()]);return a.exists&&b.exists;}return false;}
 function ownedUser(req){return db().collection('users').doc(phone(req));}
+
+// Read and update the signed-in user's own profile using the Firebase Admin SDK.
+// Identity is derived exclusively from the verified Firebase token (req.user.phone).
+router.get('/',asyncRoute(async(req,res)=>{
+  const snap=await ownedUser(req).get();
+  const d=snap.exists?(snap.data()||{}):{};
+  res.set('Cache-Control','no-store');
+  res.json({profile:{
+    name:clean(d.name||d.displayName,80),
+    bio:clean(d.bio||d.about,500)
+  }});
+}));
+router.put('/',asyncRoute(async(req,res)=>{
+  const body=req.body||{};
+  const name=clean(body.name,80);
+  if(!name)throw httpError(400,'Name is required.','invalid_profile');
+  const bio=clean(body.bio,500);
+  const ref=ownedUser(req);
+  await ref.set({name,bio,about:bio,profileUpdatedAt:ts()},{merge:true});
+  const latest=await ref.get(),d=latest.data()||{};
+  res.set('Cache-Control','no-store');
+  res.json({ok:true,profile:{name:clean(d.name||d.displayName,80),bio:clean(d.bio||d.about,500)}});
+}));
 // Drafts: every operation is scoped to the verified Firebase phone identity.
 router.get('/drafts',asyncRoute(async(req,res)=>{const s=await ownedUser(req).collection('drafts').orderBy('updatedAt','desc').limit(200).get();res.json({items:s.docs.map(d=>({id:d.id,...d.data()}))});}));
 router.post('/drafts',asyncRoute(async(req,res)=>{const data={...req.body};delete data.id;delete data.userPhone;delete data.ownerPhone;data.title=clean(data.title||data.text||data.caption,2200);data.updatedAt=ts();data.createdAt=ts();data.status='draft';data.ownerPhone=phone(req);const ref=await ownedUser(req).collection('drafts').add(data);res.status(201).json({id:ref.id,...data});}));
