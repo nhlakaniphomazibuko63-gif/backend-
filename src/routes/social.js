@@ -4,7 +4,7 @@ const { getDb, admin } = require('../lib/firebase');
 const { httpError, normPhone, asyncRoute } = require('../lib/http');
 const router = express.Router();
 const {createNotification}=require('../lib/notifications');
-const {isPrivate,canViewAccount,findUser}=require('../lib/privacy');
+const {isPrivate,canViewAccount,isBlockedEitherWay,invalidateBlockedCache,findUser}=require('../lib/privacy');
 const db = () => getDb();
 function variants(p){const n=normPhone(p);if(!n)return [];const local=n.startsWith('27')?'0'+n.slice(2):n;return [...new Set([n,local,'+'+n])];}
 async function hasEdge(owner,col,target){const snaps=await Promise.all(variants(target).map(v=>db().collection('users').doc(owner).collection(col).doc(v).get()));return snaps.some(x=>x.exists);}
@@ -44,7 +44,7 @@ router.get('/reels/feed', asyncRoute(async (req,res) => {
   res.json({ items, mode });
 }));
 router.put('/follows/:targetPhone', asyncRoute(async (req,res) => {
-  const phone=req.user.phone, target=normPhone(req.params.targetPhone); if(!target || target===phone) throw httpError(400,'Invalid account.');
+  const phone=req.user.phone, target=normPhone(req.params.targetPhone); if(!target || target===phone) throw httpError(400,'Invalid account.'); if(await isBlockedEitherWay(phone,target)) throw httpError(403,'You cannot follow this account because one of you has blocked the other.');
   const mine=db().collection('users').doc(phone).collection('following').doc(target); const theirs=db().collection('users').doc(target).collection('followers').doc(phone); let following=false;
   await db().runTransaction(async tx=>{
     const [edge,targetDoc]=await Promise.all([tx.get(mine),tx.get(db().collection('users').doc(target))]); if(!targetDoc.exists) throw httpError(404,'Account not found.');
@@ -65,7 +65,7 @@ async function listPeople(req,res,kind){
   const edgeSnap=await targetSnap.ref.collection(kind).limit(500).get();
   const me=req.user.phone;const items=[];
   for(const edge of edgeSnap.docs){
-    const person=normPhone(edge.id||edge.data()?.phone);if(!person)continue;
+    const person=normPhone(edge.id||edge.data()?.phone);if(!person||await isBlockedEitherWay(req.user.phone,person))continue;
     const personSnap=await findUserDoc(person);const u=personSnap?.data()||{};
     const [isFollowing,isFollowBack]=await Promise.all([
       hasEdge(me,'following',person),hasEdge(person,'following',me)
@@ -77,7 +77,7 @@ async function listPeople(req,res,kind){
 router.get('/users/:id/followers',asyncRoute((req,res)=>listPeople(req,res,'followers')));
 router.get('/users/:id/following',asyncRoute((req,res)=>listPeople(req,res,'following')));
 async function setFollow(req,res,following){
-  const me=req.user.phone,target=normPhone(req.params.id);if(!target||target===me)throw httpError(400,'Invalid account.');
+  const me=req.user.phone,target=normPhone(req.params.id);if(!target||target===me)throw httpError(400,'Invalid account.');if(await isBlockedEitherWay(me,target))throw httpError(403,'You cannot follow or interact with this account because one of you has blocked the other.');
   const targetSnap=await findUserDoc(target);if(!targetSnap)throw httpError(404,'Account not found.');
   if(following && (targetSnap.data()||{}).privateAccount===true){const mineCheck=db().collection('users').doc(me).collection('following').doc(target),already=await mineCheck.get();if(already.exists)return res.json({ok:true,following:true,requested:false});const requestRef=targetSnap.ref.collection('followRequests').doc(me),prior=await requestRef.get();if(!prior.exists){await requestRef.set({phone:me,requesterPhone:me,status:'pending',createdAt:admin.firestore.FieldValue.serverTimestamp()});const actor=await db().collection('users').doc(me).get(),a=actor.data()||{};await createNotification({recipientId:target,actorId:me,type:'follow_request',body:`${a.name||a.username||me} requested to follow you.`}).catch(e=>console.error('[notifications] follow request:',e.message));}return res.json({ok:true,following:false,requested:true});}
   if(!following){await targetSnap.ref.collection('followRequests').doc(me).delete().catch(()=>{});}
@@ -92,8 +92,39 @@ router.post('/users/:id/follow',asyncRoute((req,res)=>setFollow(req,res,true)));
 router.post('/users/:id/unfollow',asyncRoute((req,res)=>setFollow(req,res,false)));
 
 // Account privacy and follow-request workflow. All mutations use the verified Firebase phone identity.
-router.get('/users/:id/privacy',asyncRoute(async(req,res)=>{const target=normPhone(req.params.id);const user=await findUser(target);if(!user)throw httpError(404,'Account not found.');const me=req.user.phone,privateAccount=!!(user.data()||{}).privateAccount;const following=await hasEdge(target,'followers',me),request=await user.ref.collection('followRequests').doc(me).get();res.set('Cache-Control','no-store').json({privateAccount,following,requested:request.exists,canView:!privateAccount||me===target||following});}));
+router.get('/users/:id/privacy',asyncRoute(async(req,res)=>{const target=normPhone(req.params.id);const user=await findUser(target);if(!user)throw httpError(404,'Account not found.');const me=req.user.phone,blocked=await isBlockedEitherWay(me,target),privateAccount=!!(user.data()||{}).privateAccount;const following=blocked?false:await hasEdge(target,'followers',me),request=blocked?{exists:false}:await user.ref.collection('followRequests').doc(me).get();res.set('Cache-Control','no-store').json({privateAccount,following,requested:request.exists,blocked,canView:!blocked&&(!privateAccount||me===target||following)});}));
 router.put('/users/me/privacy',asyncRoute(async(req,res)=>{const me=req.user.phone,privateAccount=req.body.privateAccount===true,ref=db().collection('users').doc(me);await ref.set({privateAccount,updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});let accepted=0;if(!privateAccount){const requests=await ref.collection('followRequests').where('status','==','pending').limit(500).get();for(const batchStart of Array.from({length:Math.ceil(requests.size/400)},(_,i)=>i*400)){const batch=db().batch();for(const d of requests.docs.slice(batchStart,batchStart+400)){const requester=normPhone(d.id||d.data()?.phone);if(!requester||requester===me)continue;const followingRef=db().collection('users').doc(requester).collection('following').doc(me),followerRef=ref.collection('followers').doc(requester);batch.set(followingRef,{phone:me,createdAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});batch.set(followerRef,{phone:requester,createdAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});batch.set(db().collection('users').doc(requester),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});batch.set(ref,{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});batch.delete(d.ref);accepted++;}await batch.commit();}}res.set('Cache-Control','no-store').json({ok:true,privateAccount,autoAccepted:accepted});}));
+// Blocked accounts: the canonical source of truth is users/{owner}.blockedUsers (array).
+router.get('/users/me/blocked',asyncRoute(async(req,res)=>{
+ const owner=normPhone(req.user.phone),ownerSnap=await findUser(owner),ids=Array.isArray(ownerSnap?.data()?.blockedUsers)?ownerSnap.data().blockedUsers:[];
+ const unique=[...new Set(ids.map(normPhone).filter(x=>x&&x!==owner))];const items=[];
+ for(const phone of unique){const uSnap=await findUser(phone),u=uSnap?.data()||{};items.push({phone,name:String(u.name||u.displayName||u.username||phone),username:String(u.username||u.userName||''),photo:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),profilePicture:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||'')});}
+ res.set('Cache-Control','no-store').json({ok:true,items,count:items.length});
+}));
+router.post('/users/:id/block',asyncRoute(async(req,res)=>{
+ const owner=normPhone(req.user.phone),target=normPhone(req.params.id);if(!target||target===owner)throw httpError(400,'You cannot block this account.');
+ const [ownerSnap,targetSnap]=await Promise.all([findUser(owner),findUser(target)]);if(!targetSnap)throw httpError(404,'Account not found.');
+ const ownerRef=ownerSnap?.ref||db().collection('users').doc(owner),targetRef=targetSnap.ref;
+ const edgePaths=[];
+ for(const id of variants(target)){edgePaths.push(ownerRef.collection('following').doc(id),ownerRef.collection('followers').doc(id));}
+ for(const id of variants(owner)){edgePaths.push(targetRef.collection('following').doc(id),targetRef.collection('followers').doc(id));}
+ const requestPaths=[...variants(target).map(id=>ownerRef.collection('followRequests').doc(id)),...variants(owner).map(id=>targetRef.collection('followRequests').doc(id))];
+ const snaps=await Promise.all([...edgePaths,...requestPaths].map(r=>r.get()));
+ const batch=db().batch();
+ let removedFollowing=0,removedFollowers=0;
+ edgePaths.forEach((ref,i)=>{if(snaps[i].exists){batch.delete(ref);if(ref.parent.id==='following')removedFollowing++;else removedFollowers++;}});
+ requestPaths.forEach((ref,i)=>{if(snaps[edgePaths.length+i].exists)batch.delete(ref);});
+ const ownerPatch={blockedUsers:admin.firestore.FieldValue.arrayUnion(...variants(target)),updatedAt:admin.firestore.FieldValue.serverTimestamp()};if(removedFollowing)ownerPatch.followingCount=admin.firestore.FieldValue.increment(-removedFollowing);if(removedFollowers)ownerPatch.followersCount=admin.firestore.FieldValue.increment(-removedFollowers);batch.set(ownerRef,ownerPatch,{merge:true});
+ // Counts on the other account are adjusted for the reciprocal edges removed.
+ const otherFollowing=edgePaths.map((r,i)=>({r,i})).filter(x=>x.r.parent.id==='following'&&x.r.parent.parent.id===targetRef.id&&snaps[x.i].exists).length;
+ const otherFollowers=edgePaths.map((r,i)=>({r,i})).filter(x=>x.r.parent.id==='followers'&&x.r.parent.parent.id===targetRef.id&&snaps[x.i].exists).length;
+ const targetPatch={};if(otherFollowing)targetPatch.followingCount=admin.firestore.FieldValue.increment(-otherFollowing);if(otherFollowers)targetPatch.followersCount=admin.firestore.FieldValue.increment(-otherFollowers);if(Object.keys(targetPatch).length)batch.set(targetRef,targetPatch,{merge:true});
+ await batch.commit();invalidateBlockedCache(owner);invalidateBlockedCache(target);res.json({ok:true,blocked:true,unfollowed:true});
+}));
+router.delete('/users/:id/block',asyncRoute(async(req,res)=>{
+ const owner=normPhone(req.user.phone),target=normPhone(req.params.id);if(!target||target===owner)throw httpError(400,'Invalid account.');const ownerSnap=await findUser(owner);const ref=ownerSnap?.ref||db().collection('users').doc(owner);await ref.set({blockedUsers:admin.firestore.FieldValue.arrayRemove(...variants(target)),updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});invalidateBlockedCache(owner);res.json({ok:true,blocked:false});
+}));
+
 // Follow-request endpoints deliberately avoid Firestore composite-index requirements.
 // Requests are stored below the actual user document reference used at request time,
 // which may be a local (0...) or canonical (27...) phone document ID.
@@ -144,6 +175,7 @@ router.get('/follow-requests',asyncRoute(async(req,res)=>{
 router.post('/follow-requests/:phone/accept',asyncRoute(async(req,res)=>{
   const owner=normPhone(req.user.phone),who=normPhone(req.params.phone);
   if(!owner||!who||who===owner) throw httpError(400,'Invalid follow request.');
+  if(await isBlockedEitherWay(owner,who))throw httpError(403,'This follow request is unavailable because one account has blocked the other.');
   const ownerRef=await resolveAccountRef(owner),requestRef=ownerRef.collection('followRequests').doc(who);
   const requesterRef=await resolveAccountRef(who);
   const mine=requesterRef.collection('following').doc(owner),theirs=ownerRef.collection('followers').doc(who);

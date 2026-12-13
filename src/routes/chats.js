@@ -3,6 +3,7 @@ const express = require('express');
 const { getDb, admin } = require('../lib/firebase');
 const { httpError, asyncRoute, normPhone } = require('../lib/http');
 const router = express.Router();
+const {isBlockedEitherWay}=require('../lib/privacy');
 const db = () => getDb();
 const clean = (v, n = 300) => String(v ?? '').trim().slice(0, n);
 router.post('/:peer/missed-call', asyncRoute(async (req, res) => {
@@ -28,7 +29,7 @@ router.post('/:peer/missed-call', asyncRoute(async (req, res) => {
   }
   if (!callerSnap.exists || !peerSnap.exists) throw httpError(404, 'Chat participant not found.');
   const callerData = callerSnap.data() || {}, peerData = peerSnap.data() || {};
-  if ((callerData.blockedContacts || {})[peer] || (peerData.blockedContacts || {})[caller]) {
+  if (await isBlockedEitherWay(caller,peer) || (callerData.blockedContacts || {})[peer] || (peerData.blockedContacts || {})[caller]) {
     throw httpError(403, 'This chat is unavailable because one participant has blocked the other.');
   }
   const room = [caller, peer].sort().join('_');
