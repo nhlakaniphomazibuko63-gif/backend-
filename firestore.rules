@@ -7,6 +7,14 @@ service cloud.firestore {
     function followingOwner(owner) {
       return signedIn() && exists(/databases/$(database)/documents/users/$(myPhone())/following/$(owner));
     }
+    function blockedIn(blocker, blocked) {
+      return exists(/databases/$(database)/documents/users/$(blocker))
+        && get(/databases/$(database)/documents/users/$(blocker)).data.blockedUsers is list
+        && get(/databases/$(database)/documents/users/$(blocker)).data.blockedUsers.hasAny([blocked]);
+    }
+    function blockedEither(owner) {
+      return signedIn() && (blockedIn(myPhone(), owner) || blockedIn(owner, myPhone()));
+    }
     function friendsWith(owner) {
       return signedIn()
         && exists(/databases/$(database)/documents/users/$(myPhone())/contacts/$(owner))
@@ -14,7 +22,7 @@ service cloud.firestore {
     }
     function accountAllowsReel(data) {
       let owner = data.userId is string ? data.userId : (data.userPhone is string ? data.userPhone : data.authorId);
-      return owner == myPhone() || !exists(/databases/$(database)/documents/users/$(owner)) || get(/databases/$(database)/documents/users/$(owner)).data.privateAccount != true || followingOwner(owner);
+      return owner == myPhone() || (!blockedEither(owner) && (!exists(/databases/$(database)/documents/users/$(owner)) || get(/databases/$(database)/documents/users/$(owner)).data.privateAccount != true || followingOwner(owner)));
     }
     function canReadReel(data) {
       return accountAllowsReel(data) && (
@@ -34,7 +42,7 @@ service cloud.firestore {
 
     // Existing phone-number document IDs are retained. Public profile fields can be read by signed-in users.
     match /users/{phone} {
-      allow read: if signedIn();
+      allow read: if signedIn() && (myPhone() == phone || !blockedEither(phone));
       allow create, update, delete: if signedIn() && myPhone() == phone;
       match /following/{targetPhone} {
         allow read: if signedIn() && myPhone() == phone;
@@ -52,7 +60,7 @@ service cloud.firestore {
 
     match /reels/{reelId} {
       // Public content can be read without login. Restricted content requires a valid phone identity.
-      allow read: if resource.data.privacy == 'public' || canReadReel(resource.data);
+      allow read: if (resource.data.privacy == 'public' && !signedIn()) || canReadReel(resource.data);
       // Creation, edits, and deletion go through the trusted API so owner/metadata cannot be forged.
       allow create, update, delete: if false;
       match /comments/{commentId} {
@@ -160,12 +168,15 @@ service cloud.firestore {
     function isChatParticipant(room) {
       return signedIn() && room is string
         && (room.matches('^' + myPhone() + '_[0-9]{7,15}$')
-          || room.matches('^[0-9]{7,15}_' + myPhone() + '$'));
+          || room.matches('^[0-9]{7,15}_' + myPhone() + '$'))
+        && !blockedEither(room.matches('^' + myPhone() + '_') ? room.split('_')[1] : room.split('_')[0]);
     }
     function hasChatParticipants(data) {
       return data.keys().hasAny(['participants'])
         && data.participants is list
-        && data.participants.hasAny([myPhone()]);
+        && data.participants.hasAny([myPhone()])
+        && data.participants.size() == 2
+        && !blockedEither(data.participants[0] == myPhone() ? data.participants[1] : data.participants[0]);
     }
     function validChatParticipants(data) {
       return data.participants is list
@@ -176,6 +187,7 @@ service cloud.firestore {
         && data.participants[1].matches('^[0-9]{7,15}$')
         && data.participants[0] != data.participants[1]
         && data.participants.hasAny([myPhone()])
+        && !blockedEither(data.participants[0] == myPhone() ? data.participants[1] : data.participants[0])
         && (data.room == data.participants[0] + '_' + data.participants[1]
           || data.room == data.participants[1] + '_' + data.participants[0]);
     }
