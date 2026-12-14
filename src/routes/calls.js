@@ -29,6 +29,51 @@ router.post('/:id/end',asyncRoute(async(req,res)=>{const ref=db().collection('ca
 router.post('/:id/missed',asyncRoute(async(req,res)=>{const ref=db().collection('calls').doc(req.params.id);let call;await db().runTransaction(async tx=>{const s=await tx.get(ref);if(!s.exists)throw httpError(404,'Call not found.');call=s.data();if(![call.caller,call.callee].includes(req.user.phone))throw httpError(403,'This call does not belong to your account.');if(call.status!=='ringing')return;tx.update(ref,{status:'missed',missed:true,missedAt:stamp(),endedAt:stamp(),durationSeconds:0});});if(call?.caller!==req.user.phone)await pushTo(call.caller,{title:'Missed NT call',body:'Your call was not answered.',data:{type:'nt_call_missed',callId:req.params.id}});res.json({ok:true});}));
 router.delete('/history',asyncRoute(async(req,res)=>{const [a,b]=await Promise.all([db().collection('calls').where('caller','==',req.user.phone).limit(300).get(),db().collection('calls').where('callee','==',req.user.phone).limit(300).get()]);const batch=db().batch();[...a.docs,...b.docs].forEach(d=>batch.set(d.ref,{historyClearedFor:admin.firestore.FieldValue.arrayUnion(req.user.phone)},{merge:true}));await batch.commit();res.json({ok:true,cleared:a.size+b.size});}));
 router.delete('/scheduled/:id',asyncRoute(async(req,res)=>{const ref=db().collection('scheduledCalls').doc(req.params.id),s=await ref.get();if(!s.exists)throw httpError(404,'Scheduled call not found.');const d=s.data();if(![d.caller,d.callee].includes(req.user.phone))throw httpError(403,'This reminder does not belong to your account.');await ref.update({status:'cancelled',cancelledAt:stamp(),cancelledBy:req.user.phone});res.json({ok:true});}));
-async function processScheduledCalls(){const now=Date.now(),due=await db().collection('scheduledCalls').where('status','==','scheduled').limit(300).get();let count=0;for(const d of due.docs){const x=d.data()||{},at=Number(x.scheduledAtMs||0);if(!at||at>now)continue;if(now-at>3600000){await d.ref.set({status:'expired',expiredAt:stamp()},{merge:true});continue;}let callerSent=!!x.callerReminded,calleeSent=!!x.calleeReminded;if(!callerSent){const r=await pushTo(x.caller,{title:'NT scheduled call',body:'Your scheduled call is due now.',data:{type:'nt_scheduled_call_due',scheduleId:d.id,peer:x.callee,mode:x.mode}});callerSent=r.sent>0;}if(!calleeSent){const r=await pushTo(x.callee,{title:'NT scheduled call',body:'Your scheduled call is due now.',data:{type:'nt_scheduled_call_due',scheduleId:d.id,peer:x.caller,mode:x.mode}});calleeSent=r.sent>0;}const complete=callerSent&&calleeSent;await d.ref.set({callerReminded:callerSent,calleeReminded:calleeSent,pushAttemptAt:stamp(),...(complete?{reminded:true,status:'reminded',remindedAt:stamp()}: {})},{merge:true});if(complete)count++;}return count;}
-async function processStaleCalls(){const now=Date.now(),snap=await db().collection('calls').where('status','==','ringing').limit(300).get();let count=0;for(const d of snap.docs){const x=d.data()||{};if(now-Number(x.createdAtMs||0)<30000)continue;let changed=false;await db().runTransaction(async tx=>{const fresh=await tx.get(d.ref);if(!fresh.exists||fresh.data().status!=='ringing'||now-Number(fresh.data().createdAtMs||0)<30000)return;tx.update(d.ref,{status:'missed',missed:true,missedAt:stamp(),endedAt:stamp(),durationSeconds:0});changed=true;});if(changed){await Promise.all([pushTo(x.caller,{title:'Missed NT call',body:`Your call to ${x.calleeName||x.callee} was not answered.`,data:{type:'nt_call_missed',callId:d.id}}),pushTo(x.callee,{title:'Missed NT call',body:`You missed a call from ${x.callerName||x.caller}.`,data:{type:'nt_call_missed',callId:d.id}})]);count++;}}return count;}
+async function processScheduledCalls(limit = 50) {
+ const now = Date.now();
+ const due = await db().collection('scheduledCalls').where('status','==','scheduled').limit(Math.min(50, Math.max(1, Number(limit)||50))).get();
+ if (due.empty) return 0;
+ const batch = db().batch();
+ let count = 0, writes = 0;
+ for (const d of due.docs) {
+  const x = d.data() || {}, at = Number(x.scheduledAtMs || x.scheduledAt?.toMillis?.() || 0);
+  if (!at || at > now) continue;
+  if (now - at > 3600000) {
+   batch.set(d.ref, {status:'expired',expiredAt:stamp()}, {merge:true}); writes++; continue;
+  }
+  let callerSent = !!x.callerReminded, calleeSent = !!x.calleeReminded;
+  if (!callerSent) {
+   const r = await pushTo(x.caller,{title:'NT scheduled call',body:'Your scheduled call is due now.',data:{type:'nt_scheduled_call_due',scheduleId:d.id,peer:x.callee,mode:x.mode}});
+   callerSent = r.sent > 0;
+  }
+  if (!calleeSent) {
+   const r = await pushTo(x.callee,{title:'NT scheduled call',body:'Your scheduled call is due now.',data:{type:'nt_scheduled_call_due',scheduleId:d.id,peer:x.caller,mode:x.mode}});
+   calleeSent = r.sent > 0;
+  }
+  const complete = callerSent && calleeSent;
+  batch.set(d.ref,{callerReminded:callerSent,calleeReminded:calleeSent,pushAttemptAt:stamp(),...(complete?{reminded:true,status:'reminded',remindedAt:stamp()}: {})},{merge:true});
+  writes++;
+  if (complete) count++;
+ }
+ if (writes) await batch.commit();
+ return count;
+}
+async function processStaleCalls(limit = 50) {
+ const now = Date.now();
+ const snap = await db().collection('calls').where('status','==','ringing').limit(Math.min(50, Math.max(1, Number(limit)||50))).get();
+ if (snap.empty) return 0;
+ const stale = snap.docs.filter(d => now - Number((d.data()||{}).createdAtMs||0) >= 30000);
+ if (!stale.length) return 0;
+ const batch = db().batch();
+ for (const d of stale) batch.update(d.ref,{status:'missed',missed:true,missedAt:stamp(),endedAt:stamp(),durationSeconds:0});
+ await batch.commit();
+ await Promise.all(stale.flatMap(d => {
+  const x = d.data() || {};
+  return [
+   pushTo(x.caller,{title:'Missed NT call',body:`Your call to ${x.calleeName||x.callee} was not answered.`,data:{type:'nt_call_missed',callId:d.id}}),
+   pushTo(x.callee,{title:'Missed NT call',body:`You missed a call from ${x.callerName||x.caller}.`,data:{type:'nt_call_missed',callId:d.id}})
+  ];
+ }));
+ return stale.length;
+}
 module.exports={router,processScheduledCalls,processStaleCalls};

@@ -218,11 +218,31 @@ router.post('/:id/stop', asyncRoute(async (req, res) => {
   }
   res.json({ ok: true, stopped: true });
 }));
-async function expireLiveLocationSessions() {
-  const snap = await db().collection('liveLocationSessions').where('expiresAt', '<=', ts()).limit(200).get();
-  let expired = 0;
-  for (const doc of snap.docs) { const d = doc.data(); if (d.status === 'active') { await stopExpired(doc.ref, d); expired++; } }
-  return expired;
+async function expireLiveLocationSessions(limit = 50) {
+  const snap = await db().collection('liveLocationSessions')
+    .where('expiresAt', '<=', ts())
+    .limit(Math.min(50, Math.max(1, Number(limit) || 50)))
+    .get();
+  if (snap.empty) return 0;
+  const expiredDocs = snap.docs.filter(doc => (doc.data() || {}).status === 'active');
+  if (!expiredDocs.length) return 0;
+  // One bounded query + one batch write. The active pointer is deliberately not
+  // overwritten here: a newer session may already own that sender's pointer.
+  const batch = db().batch();
+  for (const doc of expiredDocs) {
+    batch.update(doc.ref, {
+      status: 'expired',
+      latitude: admin.firestore.FieldValue.delete(),
+      longitude: admin.firestore.FieldValue.delete(),
+      accuracy: admin.firestore.FieldValue.delete(),
+      heading: admin.firestore.FieldValue.delete(),
+      speed: admin.firestore.FieldValue.delete(),
+      endedAt: serverTime(),
+      updatedAt: serverTime()
+    });
+  }
+  await batch.commit();
+  return expiredDocs.length;
 }
 module.exports = router;
 module.exports.expireLiveLocationSessions = expireLiveLocationSessions;
