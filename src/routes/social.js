@@ -71,12 +71,12 @@ router.get('/reels/feed', asyncRoute(async (req,res) => {
 }));
 router.put('/follows/:targetPhone', asyncRoute(async (req,res) => {
   const phone=req.user.phone, target=normPhone(req.params.targetPhone); if(!target || target===phone) throw httpError(400,'Invalid account.');
-  const mine=db().collection('users').doc(phone).collection('following').doc(target); const theirs=db().collection('users').doc(target).collection('followers').doc(phone); let following=false;
+  const targetRef=db().collection('users').doc(target),mine=db().collection('users').doc(phone).collection('following').doc(target); const theirs=targetRef.collection('followers').doc(phone); let following=false,changed=false;
   await db().runTransaction(async tx=>{
     const [edge,targetDoc]=await Promise.all([tx.get(mine),tx.get(db().collection('users').doc(target))]); if(!targetDoc.exists) throw httpError(404,'Account not found.');
-    if(edge.exists){tx.delete(mine);tx.delete(theirs);tx.set(db().collection('users').doc(phone),{followingCount:admin.firestore.FieldValue.increment(-1)},{merge:true});tx.set(db().collection('users').doc(target),{followersCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}
-    else{tx.create(mine,{phone:target,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(theirs,{phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(db().collection('users').doc(phone),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});tx.set(db().collection('users').doc(target),{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});following=true;}
-  }); res.json({following});
+    if(edge.exists){tx.delete(mine);tx.delete(theirs);changed=true;tx.set(db().collection('users').doc(phone),{followingCount:admin.firestore.FieldValue.increment(-1)},{merge:true});tx.set(targetRef,{followersCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}
+    else{tx.create(mine,{phone:target,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(theirs,{phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(db().collection('users').doc(phone),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});tx.set(targetRef,{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});following=true;changed=true;}
+  }); if(changed)await targetRef.collection('followerEvents').add({actorPhone:phone,action:following?'follow':'unfollow',createdAt:admin.firestore.FieldValue.serverTimestamp()}).catch(e=>console.warn('[follower-events]',e.message));res.json({following});
 }));
 
 // Authenticated profile social graph endpoints. The caller may follow/unfollow only
@@ -105,12 +105,12 @@ router.get('/users/:id/following',asyncRoute((req,res)=>listPeople(req,res,'foll
 async function setFollow(req,res,following){
   const me=req.user.phone,target=normPhone(req.params.id);if(!target||target===me)throw httpError(400,'Invalid account.');
   const targetSnap=await findUserDoc(target);if(!targetSnap)throw httpError(404,'Account not found.');
-  const mine=db().collection('users').doc(me).collection('following').doc(target),theirs=targetSnap.ref.collection('followers').doc(me);
+  const mine=db().collection('users').doc(me).collection('following').doc(target),theirs=targetSnap.ref.collection('followers').doc(me);let changed=false;
   await db().runTransaction(async tx=>{
     const [edge,reverse]=await Promise.all([tx.get(mine),tx.get(theirs)]);
-    if(following){if(!edge.exists)tx.set(mine,{phone:target,createdAt:admin.firestore.FieldValue.serverTimestamp()});if(!reverse.exists)tx.set(theirs,{phone:me,createdAt:admin.firestore.FieldValue.serverTimestamp()});if(!edge.exists)tx.set(db().collection('users').doc(me),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});if(!reverse.exists)tx.set(targetSnap.ref,{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});}
-    else{if(edge.exists)tx.delete(mine);if(reverse.exists)tx.delete(theirs);if(edge.exists)tx.set(db().collection('users').doc(me),{followingCount:admin.firestore.FieldValue.increment(-1)},{merge:true});if(reverse.exists)tx.set(targetSnap.ref,{followersCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}
-  });if(following){const meSnap=await db().collection('users').doc(me).get();const mu=meSnap.data()||{};await createNotification({recipientId:target,actorId:me,type:'follow',body:`${mu.name||mu.username||me} followed you.`}).catch(e=>console.error('[notifications] follow:',e.message));}res.json({ok:true,following});
+    if(following){if(!edge.exists){tx.set(mine,{phone:target,createdAt:admin.firestore.FieldValue.serverTimestamp()});changed=true;}if(!reverse.exists)tx.set(theirs,{phone:me,createdAt:admin.firestore.FieldValue.serverTimestamp()});if(!edge.exists)tx.set(db().collection('users').doc(me),{followingCount:admin.firestore.FieldValue.increment(1)},{merge:true});if(!reverse.exists)tx.set(targetSnap.ref,{followersCount:admin.firestore.FieldValue.increment(1)},{merge:true});}
+    else{if(edge.exists){tx.delete(mine);changed=true;}if(reverse.exists)tx.delete(theirs);if(edge.exists)tx.set(db().collection('users').doc(me),{followingCount:admin.firestore.FieldValue.increment(-1)},{merge:true});if(reverse.exists)tx.set(targetSnap.ref,{followersCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}
+  });if(changed){await targetSnap.ref.collection('followerEvents').add({actorPhone:me,action:following?'follow':'unfollow',createdAt:admin.firestore.FieldValue.serverTimestamp()}).catch(e=>console.warn('[follower-events]',e.message));}if(following){const meSnap=await db().collection('users').doc(me).get();const mu=meSnap.data()||{};await createNotification({recipientId:target,actorId:me,type:'follow',body:`${mu.name||mu.username||me} followed you.`}).catch(e=>console.error('[notifications] follow:',e.message));}res.json({ok:true,following});
 }
 router.post('/users/:id/follow',asyncRoute((req,res)=>setFollow(req,res,true)));
 router.post('/users/:id/unfollow',asyncRoute((req,res)=>setFollow(req,res,false)));

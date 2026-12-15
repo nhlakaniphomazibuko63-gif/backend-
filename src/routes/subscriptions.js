@@ -24,6 +24,35 @@ router.post('/subscription-plans/:planId/checkout',asyncRoute(async(req,res)=>{
 }));
 router.get('/my-subscription',asyncRoute(async(req,res)=>{const snap=await db().collection('users').doc(req.user.phone).get();const owner=normPhone(req.user.phone)===normPhone('0634557784');const sub=owner?{planId:'owner',planName:'Owner access',status:'active',currentPeriodEnd:admin.firestore.Timestamp.fromMillis(Date.now()+30*86400000)}:(snap.data()?.subscription||{});res.set('Cache-Control','no-store');res.json({owner,subscription:owner?{planId:'owner',planName:'Owner access',status:'active',currentPeriodEnd:null,expiresAt:null,cancelAtPeriodEnd:false,active:true}:publicSubscription(sub),plans:Object.values(plans).map(p=>({id:p.id,name:p.name,priceRand:priceFor(p),currency:'ZAR',durationDays:30,features:p.features,available:priceFor(p)!==null}))});}));
 router.post('/my-subscription/cancel',asyncRoute(async(req,res)=>{const ref=db().collection('users').doc(req.user.phone);let result;await db().runTransaction(async tx=>{const snap=await tx.get(ref);const sub=snap.data()?.subscription||{};const end=millis(sub.currentPeriodEnd);if(!sub.planId||end<=Date.now()||!['active','cancelled'].includes(String(sub.status||'')))throw httpError(409,'There is no active subscription to cancel.');if(sub.cancelAtPeriodEnd){result=publicSubscription(sub);return;}const next={...sub,status:'active',cancelAtPeriodEnd:true,cancelRequestedAt:admin.firestore.FieldValue.serverTimestamp(),updatedAt:admin.firestore.FieldValue.serverTimestamp()};tx.set(ref,{subscription:next},{merge:true});result=publicSubscription({...sub,cancelAtPeriodEnd:true});});await db().collection('subscriptions').doc(req.user.phone).set({subscriberPhone:req.user.phone,userPhone:req.user.phone,planId:result.planId,planName:result.planName,status:'active',cancelAtPeriodEnd:true,currentPeriodEnd:admin.firestore.Timestamp.fromMillis(millis(result.currentPeriodEnd)),updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});res.json({ok:true,subscription:result,message:'Renewal cancelled. Your access remains active until the current paid period ends.'});}));
+
+// NT Studio: authenticated, owner-only posts and real engagement analytics.
+router.get('/creator/studio',asyncRoute(async(req,res)=>{
+ const phone=req.user.phone,dbRef=db(),userRef=dbRef.collection('users').doc(phone),since=admin.firestore.Timestamp.fromMillis(Date.now()-7*24*60*60*1000);
+ const [userSnap,followersSnap,reelsSnap,followerEventsSnap]=await Promise.all([
+  userRef.get(),userRef.collection('followers').get(),dbRef.collection('reels').orderBy('createdAt','desc').limit(5000).get(),userRef.collection('followerEvents').where('createdAt','>=',since).get().catch(()=>({docs:[]}))
+ ]);
+ const own=reelsSnap.docs.filter(d=>{const x=d.data()||{};const owner=normPhone(x.userPhone||x.userId||x.authorPhone||x.ownerPhone||x.authorId);return owner===phone&&x.deleted!==true;});
+ const posts=await Promise.all(own.map(async d=>{
+  const x=d.data()||{},[likes,comments,views]=await Promise.all([
+   d.ref.collection('likes').get(),d.ref.collection('comments').get(),d.ref.collection('views').get()
+  ]);
+  const likesCount=Math.max(likes.size,Number(x.likesCount??x.likes??0)||0),commentsCount=Math.max(comments.size,Number(x.commentsCount||0)||0),viewsCount=Math.max(views.size,Number(x.viewsCount??x.views??0)||0);
+  const thumbnail=String(x.thumbnail||x.thumbnailUrl||x.imageUrl||x.photoUrl||x.coverUrl||'');const media=String(x.media||x.mediaUrl||x.videoUrl||x.imageUrl||x.photoUrl||'');
+  return {id:d.id,type:x.type||'video',caption:String(x.caption||x.title||x.text||''),thumbnail,media,views:viewsCount,likes:likesCount,comments:commentsCount,createdAt:x.createdAt?.toDate?.().toISOString?.()||null};
+ }));
+ posts.sort((a,b)=>Date.parse(b.createdAt||0)-Date.parse(a.createdAt||0));
+ let views7d=0,likes7d=0,followers7d=0;
+ for(const d of own){
+  const [v,l]=await Promise.all([
+   d.ref.collection('views').where('createdAt','>=',since).get(),
+   d.ref.collection('likes').where('createdAt','>=',since).get()
+  ]);views7d+=v.size;likes7d+=l.size;
+ }
+ followers7d=followerEventsSnap.docs.reduce((net,d)=>net+(String(d.data()?.action)==='follow'?1:String(d.data()?.action)==='unfollow'?-1:0),0);
+ const stats={views:posts.reduce((n,x)=>n+x.views,0),followers:followersSnap.size,likes:posts.reduce((n,x)=>n+x.likes,0),posts:posts.length,views7d,followers7d,likes7d};
+ res.set('Cache-Control','no-store').json({ok:true,posts,stats,windowDays:7,profile:{photo:String(userSnap.data()?.photo||userSnap.data()?.photoURL||userSnap.data()?.profilePhoto||''),bio:String(userSnap.data()?.bio||userSnap.data()?.about||''),username:String(userSnap.data()?.username||userSnap.data()?.userName||'')}});
+}));
+
 router.get('/creator/analytics',asyncRoute(async(req,res)=>{
  const ownerPhone=normPhone('0634557784'),phone=req.user.phone,userRef=db().collection('users').doc(phone),userSnap=await userRef.get(),user=userSnap.data()||{},sub=user.subscription||{};
  const end=millis(sub.currentPeriodEnd),active=!!sub.planId&&end>Date.now()&&['active','cancelled'].includes(String(sub.status||''));

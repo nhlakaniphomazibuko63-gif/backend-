@@ -106,6 +106,15 @@ router.patch('/:reelId/visibility',asyncRoute(async(req,res)=>{
  res.set('Cache-Control','no-store').json({ok:true,id:saved.id,visibility:savedData.visibility,privacy:savedData.privacy});
 }));
 
+router.patch('/:reelId',asyncRoute(async(req,res)=>{
+ const reelId=String(req.params.reelId||'');if(!reelId)throw httpError(400,'Reel ID is required.');
+ const ref=getDb().collection('reels').doc(reelId),snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');
+ const data=snap.data()||{};if(!reelOwnerMatches(data,req.user.phone,req.user.uid))throw httpError(403,'You can only edit your own post.');
+ const caption=String(req.body.caption??req.body.title??req.body.text??'').trim().slice(0,2200);if(!caption)throw httpError(400,'Caption cannot be empty.');
+ await ref.set({title:caption,text:caption,caption,updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
+ res.set('Cache-Control','no-store').json({ok:true,id:reelId,caption});
+}));
+
 router.delete('/:reelId',asyncRoute(async(req,res)=>{
  const reelId=String(req.params.reelId||'');if(!reelId)throw httpError(400,'Reel ID is required.');
  const ref=getDb().collection('reels').doc(reelId);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');const data=snap.data()||{};
@@ -113,6 +122,26 @@ router.delete('/:reelId',asyncRoute(async(req,res)=>{
  const mediaUrl=String(data.media||data.videoUrl||data.imageUrl||'');const inferred=(()=>{try{const u=new URL(mediaUrl);if(u.hostname!=='res.cloudinary.com')return '';const m=u.pathname.match(/\/(?:image|video|raw)\/upload\/(?:v\d+\/)?(.+)$/);return m?m[1].replace(/\.[A-Za-z0-9]+$/,''):'';}catch{return '';}})();const publicId=String(data.cloudinaryPublicId||inferred);const resource=['image','video','raw'].includes(data.cloudinaryResourceType)?data.cloudinaryResourceType:(mediaUrl.includes('/image/upload/')?'image':data.type==='photo'?'image':'video');
  // Remove media first. If this fails, retain the Firestore post so it is not orphaned.
  if(publicId)await cloudinaryDestroy(publicId,resource);
- await ref.delete();res.set('Cache-Control','no-store').json({ok:true,deletedId:reelId,deleted:true});
+ // Clean user-level analytics/interactions that are stored outside the Reel tree.
+ // Firestore recursiveDelete removes every nested likes/comments/views/reactions
+ // collection under this Reel, including comment likes and replies.
+ async function deleteQueryPages(query){
+  while(true){const page=await query.limit(400).get();if(page.empty)break;const batch=db().batch();page.docs.forEach(doc=>batch.delete(doc.ref));await batch.commit();if(page.size<400)break;query=query.startAfter(page.docs[page.docs.length-1]);}
+ }
+ for(const collection of ['reelInteractions','likedReels','savedReels','reelAnalytics','postAnalytics','reelViews','postViews']){
+  try{await deleteQueryPages(db().collectionGroup(collection).where('reelId','==',reelId));}catch(err){try{await deleteQueryPages(db().collectionGroup(collection).where('postId','==',reelId));}catch(inner){console.warn('[reel-delete] Could not clean collectionGroup',collection,inner.message);}}
+ }
+ for(const collection of ['notifications','userNotifications']){
+  try{await deleteQueryPages(db().collection(collection).where('reelId','==',reelId));}catch(err){console.warn('[reel-delete] Notification cleanup skipped for',collection,err.message);}
+ }
+ if(typeof db().recursiveDelete==='function')await db().recursiveDelete(ref);
+ else {
+  // Fallback for older Admin SDKs: remove known nested engagement trees in pages.
+  for(const child of ['likes','comments','views','reactions','saves','shares','gifts']){
+   const sub=ref.collection(child);const docs=await sub.get();for(const doc of docs.docs){if(typeof db().recursiveDelete==='function')await db().recursiveDelete(doc.ref);else await doc.ref.delete();}
+  }
+  await ref.delete();
+ }
+ res.set('Cache-Control','no-store').json({ok:true,deletedId:reelId,deleted:true,cascadeDeleted:true});
 }));
 module.exports=router;
