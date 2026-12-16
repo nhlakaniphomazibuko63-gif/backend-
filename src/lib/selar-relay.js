@@ -12,8 +12,8 @@ function normaliseZapierSale(body){
  const amount=Number(amountText);
  const currency=String(pick(d.currency,d.currency_code,d.currencyCode,'')||'').trim().toUpperCase();
  let slug=String(pick(d.product_slug,d.productSlug,d.product?.slug,d.product_link,d.productLink,d.product_url,d.productUrl,'')||'').trim();
- const linkMatch=slug.match(/(?:selar\.com\/|selar\.co\/)?([a-z0-9]{10})(?:[/?#]|$)/i);
- if(linkMatch)slug=linkMatch[1].toLowerCase();
+ const linkMatch=slug.match(/(?:selar\.com\/|selar\.co\/)?([a-z0-9]{10,16})(?:[/?#]|$)/i);
+ if(linkMatch)slug=linkMatch[1];
  return {
   event:String(pick(body?.event,body?.event_name,body?.trigger,'selar.new_sale')||'').toLowerCase(),
   status:String(pick(d.status,d.payment_status,d.paymentStatus,body?.status,'paid')||'').toLowerCase(),
