@@ -12,6 +12,21 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/users/$(myPhone())/contacts/$(owner))
         && exists(/databases/$(database)/documents/users/$(owner)/contacts/$(myPhone()));
     }
+    function hasCreatorSubscription(owner) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(myPhone())/creatorSubscriptions/$(owner))
+        && get(/databases/$(database)/documents/users/$(myPhone())/creatorSubscriptions/$(owner)).data.status == 'active'
+        && get(/databases/$(database)/documents/users/$(myPhone())/creatorSubscriptions/$(owner)).data.expiresAt > request.time;
+    }
+    function hasPaidPostUnlock(reelId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(myPhone())/paidPostUnlocks/$(reelId))
+        && get(/databases/$(database)/documents/users/$(myPhone())/paidPostUnlocks/$(reelId)).data.status == 'verified';
+    }
+    function canReadPaidReel(data, reelId) {
+      return !('paidPost' in data) || data.paidPost != true || ownerOf(data)
+        || hasPaidPostUnlock(reelId) || hasCreatorSubscription(data.paidPostOwnerPhone);
+    }
     function canReadReel(data) {
       return data.privacy == 'public'
         || ownerOf(data)
@@ -46,7 +61,7 @@ service cloud.firestore {
 
     match /reels/{reelId} {
       // Public content can be read without login. Restricted content requires a valid phone identity.
-      allow read: if resource.data.privacy == 'public' || canReadReel(resource.data);
+      allow read: if (resource.data.privacy == 'public' || canReadReel(resource.data)) && canReadPaidReel(resource.data, reelId);
       // Creation, edits, and deletion go through the trusted API so owner/metadata cannot be forged.
       allow create, update, delete: if false;
       match /comments/{commentId} {

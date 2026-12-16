@@ -37,6 +37,7 @@ const callsModule=require('./src/routes/calls');
 const offlineRoutes=require('./src/routes/offline');
 const notificationRoutes=require('./src/routes/notifications');
 const premiumModule=require('./src/routes/premium');
+const creatorMonetizationRoutes=require('./src/routes/creator-monetization');
 
 const app=express();app.set('trust proxy',1);app.disable('x-powered-by');
 app.use(helmet({crossOriginResourcePolicy:{policy:'cross-origin'}}));
@@ -54,8 +55,9 @@ app.use(express.urlencoded({extended:false,limit:'100kb'}));app.use(express.json
 const authLimiter=rateLimit({windowMs:Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS||900000),max:Number(process.env.AUTH_RATE_LIMIT_MAX||12),standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Please wait and try again.'}});
 app.get('/health',(_req,res)=>res.json({ok:true,service:'nt-technologies-api',project:process.env.FIREBASE_PROJECT_ID||'n-technologies-d88d0',time:new Date().toISOString()}));
 // Deployment fingerprint: verify the exact code revision serving this API.
-app.get('/api/version',(_req,res)=>res.set('Cache-Control','no-store').json({version:'notifications-v1+reel-delete-v1+sound-v1'}));
+app.get('/api/version',(_req,res)=>res.set('Cache-Control','no-store').json({version:'notifications-v1+reel-delete-v1+sound-v1+creator-selar-monetization-v1'}));
 app.post('/api/premium/selar/webhook',asyncRoute(premiumModule.handleSelarWebhook));
+app.post('/api/creator/monetization/selar/webhook',asyncRoute(creatorMonetizationRoutes.handleSelarWebhook));
 app.use('/api/auth/login',authLimiter);app.use('/api/auth/signup',authLimiter);app.use('/api/auth/forgot-pin',authLimiter);app.use('/api/auth',authRoutes);
 
 // Public PayFast ITN callbacks. New Business billing is isolated from existing payment modules.
@@ -85,6 +87,7 @@ app.use('/api/reels',requireFirebaseUser,commentRoutes);
 app.use('/api/search',requireFirebaseUser,searchRoutes);
 app.use('/api',requireFirebaseUser,socialRoutes);
 app.use('/api',requireFirebaseUser,subscriptionModule.router);
+app.use('/api/creator/monetization',requireFirebaseUser,creatorMonetizationRoutes);
 app.use('/api/premium',requireFirebaseUser,premiumRoutes);
 app.use('/api/owner',requireFirebaseUser,ownerAnalyticsRoutes);
 app.use('/api',requireFirebaseUser,earningSettlementRoutes);
