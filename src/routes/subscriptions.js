@@ -38,7 +38,7 @@ router.get('/creator/studio',asyncRoute(async(req,res)=>{
   ]);
   const likesCount=Math.max(likes.size,Number(x.likesCount??x.likes??0)||0),commentsCount=Math.max(comments.size,Number(x.commentsCount||0)||0),viewsCount=Math.max(views.size,Number(x.viewsCount??x.views??0)||0);
   const thumbnail=String(x.thumbnail||x.thumbnailUrl||x.imageUrl||x.photoUrl||x.coverUrl||'');const media=String(x.media||x.mediaUrl||x.videoUrl||x.imageUrl||x.photoUrl||'');
-  return {id:d.id,type:x.type||'video',caption:String(x.caption||x.title||x.text||''),thumbnail,media,views:viewsCount,likes:likesCount,comments:commentsCount,createdAt:x.createdAt?.toDate?.().toISOString?.()||null};
+  return {id:d.id,type:x.type||'video',caption:String(x.caption||x.title||x.text||''),thumbnail,media,views:viewsCount,likes:likesCount,comments:commentsCount,paidPost:x.paidPost===true,paidPostPriceCents:Number(x.paidPostPriceCents||0),boosted:x.boosted===true,boostedUntil:x.boostedUntil?.toDate?.().toISOString?.()||null,createdAt:x.createdAt?.toDate?.().toISOString?.()||null};
  }));
  posts.sort((a,b)=>Date.parse(b.createdAt||0)-Date.parse(a.createdAt||0));
  let views7d=0,likes7d=0,followers7d=0;
