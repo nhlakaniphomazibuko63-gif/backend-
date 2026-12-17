@@ -32,12 +32,11 @@ const promotionRoutes=require('./src/routes/promotions');
 const promotionPaymentRoutes=require('./src/routes/promotion-payments');
 const liveLocationRoutes=require('./src/routes/live-location');
 const businessPaymentModule=require('./src/routes/business-payments');
-const subscriptionModule=require('./src/routes/subscriptions');
 const callsModule=require('./src/routes/calls');
 const offlineRoutes=require('./src/routes/offline');
 const notificationRoutes=require('./src/routes/notifications');
 const premiumModule=require('./src/routes/premium');
-const creatorMonetizationRoutes=require('./src/routes/creator-monetization');
+const lockedVideoPayments=require('./src/routes/locked-video-payments');
 
 const app=express();app.set('trust proxy',1);app.disable('x-powered-by');
 app.use(helmet({crossOriginResourcePolicy:{policy:'cross-origin'}}));
@@ -55,9 +54,9 @@ app.use(express.urlencoded({extended:false,limit:'100kb'}));app.use(express.json
 const authLimiter=rateLimit({windowMs:Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS||900000),max:Number(process.env.AUTH_RATE_LIMIT_MAX||12),standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Please wait and try again.'}});
 app.get('/health',(_req,res)=>res.json({ok:true,service:'nt-technologies-api',project:process.env.FIREBASE_PROJECT_ID||'n-technologies-d88d0',time:new Date().toISOString()}));
 // Deployment fingerprint: verify the exact code revision serving this API.
-app.get('/api/version',(_req,res)=>res.set('Cache-Control','no-store').json({version:'notifications-v1+reel-delete-v1+sound-v1+creator-selar-monetization-v1'}));
+app.get('/api/version',(_req,res)=>res.set('Cache-Control','no-store').json({version:'notifications-v1+reel-delete-v1+sound-v1+locked-video-one-time-payments-v1'}));
 app.post('/api/premium/selar/webhook',asyncRoute(premiumModule.handleSelarWebhook));
-app.post('/api/creator/monetization/selar/webhook',asyncRoute(creatorMonetizationRoutes.handleSelarWebhook));
+app.post('/api/locked-video-payments/payfast/itn',asyncRoute(lockedVideoPayments.handleItn));
 app.use('/api/auth/login',authLimiter);app.use('/api/auth/signup',authLimiter);app.use('/api/auth/forgot-pin',authLimiter);app.use('/api/auth',authRoutes);
 
 // Public PayFast ITN callbacks. New Business billing is isolated from existing payment modules.
@@ -72,7 +71,6 @@ app.post('/api/payments/payfast/itn',asyncRoute(async(req,res)=>{
   const pr=getDb().collection('promotions').doc(p.promotionId),ps=await tx.get(pr);if(!ps.exists)throw httpError(404,'Promotion order not found.');
   tx.update(promoRef,{status:'complete',pfPaymentId:String(data.pf_payment_id||''),completedAt:admin.firestore.FieldValue.serverTimestamp()});tx.update(pr,{status:'pending_review',paidAt:admin.firestore.FieldValue.serverTimestamp(),pfPaymentId:String(data.pf_payment_id||''),updatedAt:admin.firestore.FieldValue.serverTimestamp()});tx.create(getDb().collection('walletLedger').doc(),{type:'promotion_payment',phone:p.phone,promotionId:p.promotionId,amountCents:p.amountCents,subtotalCents:p.subtotalCents,vatCents:p.vatCents,paymentId:id,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(getDb().collection('platformAccounts').doc('nt_owner'),{promoteRevenueCents:admin.firestore.FieldValue.increment(p.subtotalCents),promoteVatCollectedCents:admin.firestore.FieldValue.increment(p.vatCents),updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
  });return res.status(200).send('OK');}
- const subscriptionHandled=await subscriptionModule.handleItn(data);if(subscriptionHandled)return res.status(200).send('OK');
  const ref=getDb().collection('coinPayments').doc(id);await getDb().runTransaction(async tx=>{const snap=await tx.get(ref);if(!snap.exists)throw httpError(404,'Unknown payment reference.');const p=snap.data();if(p.status==='complete')return;
   if(data.payment_status!=='COMPLETE'||Math.round(Number(data.amount_gross)*100)!==p.amountCents||String(data.custom_str1||'')!==p.phone||Number(data.custom_str2)!==p.coins)throw httpError(400,'Payment details do not match the pending checkout.');
   tx.set(getDb().collection('users').doc(p.phone),{wallet:{coins:admin.firestore.FieldValue.increment(p.coins)}},{merge:true});tx.update(ref,{status:'complete',pfPaymentId:String(data.pf_payment_id||''),completedAt:admin.firestore.FieldValue.serverTimestamp()});tx.create(getDb().collection('walletLedger').doc(),{type:'coin_purchase',phone:p.phone,coins:p.coins,amountCents:p.amountCents,paymentId:id,createdAt:admin.firestore.FieldValue.serverTimestamp()});
@@ -85,9 +83,8 @@ app.use('/api/notifications',requireFirebaseUser,notificationRoutes);
 app.use('/api/payments',requireFirebaseUser,paymentRoutes);
 app.use('/api/reels',requireFirebaseUser,commentRoutes);
 app.use('/api/search',requireFirebaseUser,searchRoutes);
+app.use('/api/locked-video-payments',requireFirebaseUser,lockedVideoPayments.router);
 app.use('/api',requireFirebaseUser,socialRoutes);
-app.use('/api',requireFirebaseUser,subscriptionModule.router);
-app.use('/api/creator/monetization',requireFirebaseUser,creatorMonetizationRoutes);
 app.use('/api/premium',requireFirebaseUser,premiumRoutes);
 app.use('/api/owner',requireFirebaseUser,ownerAnalyticsRoutes);
 app.use('/api',requireFirebaseUser,earningSettlementRoutes);

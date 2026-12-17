@@ -12,20 +12,14 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/users/$(myPhone())/contacts/$(owner))
         && exists(/databases/$(database)/documents/users/$(owner)/contacts/$(myPhone()));
     }
-    function hasCreatorSubscription(owner) {
+    function hasLockedVideoUnlock(reelId) {
       return signedIn()
-        && exists(/databases/$(database)/documents/users/$(myPhone())/creatorSubscriptions/$(owner))
-        && get(/databases/$(database)/documents/users/$(myPhone())/creatorSubscriptions/$(owner)).data.status == 'active'
-        && get(/databases/$(database)/documents/users/$(myPhone())/creatorSubscriptions/$(owner)).data.expiresAt > request.time;
-    }
-    function hasPaidPostUnlock(reelId) {
-      return signedIn()
-        && exists(/databases/$(database)/documents/users/$(myPhone())/paidPostUnlocks/$(reelId))
-        && get(/databases/$(database)/documents/users/$(myPhone())/paidPostUnlocks/$(reelId)).data.status == 'verified';
+        && exists(/databases/$(database)/documents/users/$(myPhone())/reelVideoUnlocks/$(reelId))
+        && get(/databases/$(database)/documents/users/$(myPhone())/reelVideoUnlocks/$(reelId)).data.status == 'verified';
     }
     function canReadPaidReel(data, reelId) {
-      return !('paidPost' in data) || data.paidPost != true || ownerOf(data)
-        || hasPaidPostUnlock(reelId) || hasCreatorSubscription(data.paidPostOwnerPhone);
+      return !('lockedVideo' in data) || data.lockedVideo != true
+        || ownerOf(data) || hasLockedVideoUnlock(reelId);
     }
     function canReadReel(data) {
       return data.privacy == 'public'
@@ -56,6 +50,14 @@ service cloud.firestore {
       match /contacts/{otherPhone} {
         allow read: if signedIn() && (myPhone() == phone || myPhone() == otherPhone);
         allow write: if signedIn() && myPhone() == phone;
+      }
+      match /reelVideoUnlocks/{reelId} {
+        allow read: if signedIn() && myPhone() == phone;
+        allow write: if false;
+      }
+      match /lockedVideoSettings/{reelId} {
+        allow read: if signedIn() && myPhone() == phone;
+        allow write: if false;
       }
     }
 
