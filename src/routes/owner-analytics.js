@@ -54,33 +54,31 @@ function add(map, key, amount) { map.set(key, (map.get(key) || 0) + amount); }
 
 async function loadSnapshot() {
   const db = getDb();
-  const [users, reels, ledger, premiums, withdrawals, subscriptions] = await Promise.all([
+  const [users, reels, ledger, premiums, withdrawals] = await Promise.all([
     readAll(db.collection('users')),
     readAll(db.collection('reels')),
     readAll(db.collection('walletLedger')),
     readAll(db.collection('premiumRequests')),
-    readAll(db.collection('withdrawals')),
-    readAll(db.collection('subscriptions'))
+    readAll(db.collection('withdrawals'))
   ]);
-  return { users: users.docs.map(d => ({ id:d.id, ...d.data() })), reels: reels.docs.map(d => ({ id:d.id, ...d.data() })), ledger: ledger.docs.map(d => ({ id:d.id, ...d.data() })), premiums: premiums.docs.map(d => ({ id:d.id, ...d.data() })), withdrawals: withdrawals.docs.map(d => ({ id:d.id, ...d.data() })), subscriptions: subscriptions.docs.map(d => ({ id:d.id, ...d.data() })), truncated: users.truncated || reels.truncated || ledger.truncated || premiums.truncated || withdrawals.truncated || subscriptions.truncated };
+  return { users: users.docs.map(d => ({ id:d.id, ...d.data() })), reels: reels.docs.map(d => ({ id:d.id, ...d.data() })), ledger: ledger.docs.map(d => ({ id:d.id, ...d.data() })), premiums: premiums.docs.map(d => ({ id:d.id, ...d.data() })), withdrawals: withdrawals.docs.map(d => ({ id:d.id, ...d.data() })), truncated: users.truncated || reels.truncated || ledger.truncated || premiums.truncated || withdrawals.truncated };
 }
 function ledgerSource(x) { return String(x.sourceType || x.type || '').toLowerCase(); }
 function fee(x) { return val(x, 'feeCents', 'platformEarningsCents'); }
 function net(x) { return val(x, 'netCents', 'creatorEarningsCents'); }
 function gross(x) { return val(x, 'grossCents', 'valueCents'); }
 function isGift(x) { const s=ledgerSource(x); return s.includes('gift'); }
-function isSub(x) { const s=ledgerSource(x); return s.includes('subscription') || s === 'sub'; }
 function isArtist(x) { const s=ledgerSource(x); return s.includes('artist'); }
 function isLive(x) { const s=ledgerSource(x); return s.includes('live') && !s.includes('gift'); }
 function buildDaily(data, days) {
   const now = new Date(), todayStart = startOfDay(now), start = todayStart - (days - 1) * 86400000;
-  const rows = Array.from({length:days}, (_,i)=>{const d=new Date(start+i*86400000);return {date:dayKey(d.getTime()),newUsers:0,platformFeesCents:0,totalNtEarnedCents:0,giftFeesCents:0,subscriptionFeesCents:0,artistFeesCents:0,liveFeesCents:0,businessSales:0,hideLiveSales:0,posts:0,lives:0};});
+  const rows = Array.from({length:days}, (_,i)=>{const d=new Date(start+i*86400000);return {date:dayKey(d.getTime()),newUsers:0,platformFeesCents:0,totalNtEarnedCents:0,giftFeesCents:0,artistFeesCents:0,liveFeesCents:0,businessSales:0,hideLiveSales:0,posts:0,lives:0};});
   const by = new Map(rows.map(r=>[r.date,r]));
   for (const u of data.users) { const k=dayKey(millis(u.createdAt)); if(by.has(k))by.get(k).newUsers++; }
   for (const x of data.ledger) {
     const k=dayKey(millis(x.createdAt)),r=by.get(k); if(!r)continue;
     const f=fee(x);r.platformFeesCents+=f;r.totalNtEarnedCents+=f;
-    if(isGift(x))r.giftFeesCents+=f;else if(isSub(x))r.subscriptionFeesCents+=f;else if(isArtist(x))r.artistFeesCents+=f;else if(isLive(x))r.liveFeesCents+=f;
+    if(isGift(x))r.giftFeesCents+=f;else if(isArtist(x))r.artistFeesCents+=f;else if(isLive(x))r.liveFeesCents+=f;
   }
   for (const p of data.premiums) { if(p.status!=='approved')continue;const k=dayKey(millis(p.approvedAt||p.paidAt||p.createdAt)),r=by.get(k);if(!r)continue;if(p.product==='businessPage'){r.businessSales++;r.totalNtEarnedCents+=19900;}else if(p.product==='hideLive'){r.hideLiveSales++;r.totalNtEarnedCents+=2000;} }
   for (const x of data.reels) { const k=dayKey(millis(x.createdAt)),r=by.get(k);if(!r)continue;const t=String(x.type||'').toLowerCase();if(t==='live'||x.isLive===true||x.liveStatus==='live')r.lives++;else r.posts++; }
@@ -102,7 +100,7 @@ router.get('/analytics', asyncRoute(async (req,res)=>{
   const week=today-6*86400000,month=startOfMonth(now);
   const ledger=data.ledger, todayRows=ledger.filter(x=>inRange(millis(x.createdAt),today,tomorrow)),weekRows=ledger.filter(x=>millis(x.createdAt)>=week&&millis(x.createdAt)<tomorrow),monthRows=ledger.filter(x=>millis(x.createdAt)>=month&&millis(x.createdAt)<tomorrow);
   const sumFees=rows=>rows.reduce((a,x)=>a+fee(x),0), sumGross=rows=>rows.reduce((a,x)=>a+gross(x),0);
-  const gifts=ledger.filter(isGift),subs=ledger.filter(isSub),artists=ledger.filter(isArtist),lives=ledger.filter(isLive);
+  const gifts=ledger.filter(isGift),artists=ledger.filter(isArtist),lives=ledger.filter(isLive);
   const premiumsApproved=data.premiums.filter(x=>x.status==='approved');
   const saleToday=(product)=>premiumsApproved.filter(x=>x.product===product&&inRange(millis(x.approvedAt||x.paidAt||x.createdAt),today,tomorrow));
   const pendingWithdrawals=data.withdrawals.filter(x=>x.status==='pending');
@@ -124,9 +122,9 @@ router.get('/analytics', asyncRoute(async (req,res)=>{
   const category=(rows)=>({grossCents:sumGross(rows),ntFeeCents:sumFees(rows),creatorNetCents:rows.reduce((a,x)=>a+net(x),0),transactions:rows.length});
   const businessRevenue=businessToday.length*businessPrice,hideRevenue=hideToday.length*hidePrice;
   const totalTodayNt=todayFees+businessRevenue+hideRevenue;
-  const activeSubscriptionIds=new Set(data.subscriptions.filter(x=>String(x.status||'').toLowerCase()==='active' && (!x.currentPeriodEnd || millis(x.currentPeriodEnd)>Date.now())).map(x=>String(x.userPhone||x.phone||x.uid||x.id)));for(const u of data.users){const sub=u.subscription||{};if(String(sub.status||'').toLowerCase()==='active'&&(!sub.currentPeriodEnd||millis(sub.currentPeriodEnd)>Date.now()))activeSubscriptionIds.add(String(u.phone||u.id));}const activeSubscriptions=activeSubscriptionIds.size;
+  
   res.set('Cache-Control','no-store');
-  res.json({ok:true,generatedAt:new Date().toISOString(),dataTruncated:data.truncated, growth:{totalUsers,newUsersToday,newUsersThisWeek:newUsersWeek,newUsersThisMonth:newUsersMonth,activeUsersToday,totalPostsToday:postsToday,totalLivesToday:livesToday,todayVsYesterday:{today:newUsersToday,yesterday:newUsersYesterday,direction:newUsersToday>newUsersYesterday?'up':newUsersToday<newUsersYesterday?'down':'flat',label:newUsersToday>newUsersYesterday?'Growing':newUsersToday<newUsersYesterday?'Going down':'No change'},daily7},money:{todayGiftFeesCents:sumFees(todayRows.filter(isGift)),todaySubscriptionFeesCents:sumFees(todayRows.filter(isSub)),todayArtistFeesCents:sumFees(todayRows.filter(isArtist)),todayLiveFeesCents:sumFees(todayRows.filter(isLive)),todayBusinessSalesCount:businessToday.length,todayBusinessSalesCents:businessRevenue,todayHideLiveSalesCount:hideToday.length,todayHideLiveSalesCents:hideRevenue,todayTotalNtEarnedCents:totalTodayNt,thisWeekTotalNtEarnedCents:sumFees(weekRows)+premiumRevenue(data.premiums,week,tomorrow),thisMonthTotalNtEarnedCents:sumFees(monthRows)+premiumRevenue(data.premiums,month,tomorrow),daily30},breakdown:{gifts:category(gifts),subscriptions:{...category(subs),activeCount:activeSubscriptions},artists:category(artists),live:category(lives),topCreators:top(topCreatorRows),topGifters:top(topGifterRows)},pending:{withdrawalsCount:pendingWithdrawals.length,withdrawalsCents:pendingWithdrawals.reduce((a,x)=>a+Number(x.amountCents||0),0),selarVerificationsCount:pendingSelar.length,payoutsToApproveCount:pendingWithdrawals.length}});
+  res.json({ok:true,generatedAt:new Date().toISOString(),dataTruncated:data.truncated, growth:{totalUsers,newUsersToday,newUsersThisWeek:newUsersWeek,newUsersThisMonth:newUsersMonth,activeUsersToday,totalPostsToday:postsToday,totalLivesToday:livesToday,todayVsYesterday:{today:newUsersToday,yesterday:newUsersYesterday,direction:newUsersToday>newUsersYesterday?'up':newUsersToday<newUsersYesterday?'down':'flat',label:newUsersToday>newUsersYesterday?'Growing':newUsersToday<newUsersYesterday?'Going down':'No change'},daily7},money:{todayGiftFeesCents:sumFees(todayRows.filter(isGift)),todayArtistFeesCents:sumFees(todayRows.filter(isArtist)),todayLiveFeesCents:sumFees(todayRows.filter(isLive)),todayBusinessSalesCount:businessToday.length,todayBusinessSalesCents:businessRevenue,todayHideLiveSalesCount:hideToday.length,todayHideLiveSalesCents:hideRevenue,todayTotalNtEarnedCents:totalTodayNt,thisWeekTotalNtEarnedCents:sumFees(weekRows)+premiumRevenue(data.premiums,week,tomorrow),thisMonthTotalNtEarnedCents:sumFees(monthRows)+premiumRevenue(data.premiums,month,tomorrow),daily30},breakdown:{gifts:category(gifts),artists:category(artists),live:category(lives),topCreators:top(topCreatorRows),topGifters:top(topGifterRows)},pending:{withdrawalsCount:pendingWithdrawals.length,withdrawalsCents:pendingWithdrawals.reduce((a,x)=>a+Number(x.amountCents||0),0),selarVerificationsCount:pendingSelar.length,payoutsToApproveCount:pendingWithdrawals.length}});
 }));
 function premiumRevenue(rows,from,to){return rows.filter(x=>x.status==='approved'&&inRange(millis(x.approvedAt||x.paidAt||x.createdAt),from,to)).reduce((a,x)=>a+(x.product==='businessPage'?19900:x.product==='hideLive'?2000:0),0);}
 router.get('/analytics/daily',asyncRoute(async(req,res)=>{

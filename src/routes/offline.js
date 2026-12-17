@@ -2,8 +2,7 @@
 const express=require('express');const {Readable}=require('node:stream');
 const {getDb}=require('../lib/firebase');const {httpError,asyncRoute,normPhone}=require('../lib/http');
 const router=express.Router();const db=()=>getDb();const OWNER=normPhone('0634557784');
-async function canDownload(phone){if(normPhone(phone)===OWNER)return {allowed:true,owner:true};const s=await db().collection('users').doc(phone).get(),u=s.data()||{},sub=u.subscription||{},end=sub.currentPeriodEnd?.toMillis?.()||Date.parse(sub.currentPeriodEnd||0)||0;const active=!!sub.planId&&end>Date.now()&&['active','cancelled'].includes(String(sub.status||''));return {allowed:u.premium?.offline===true||active&&['nt-premium','nt-creator'].includes(sub.planId),owner:false};}
-async function requireDownload(phone){const a=await canDownload(phone);if(!a.allowed)throw httpError(402,'Offline downloads require an active NT Premium or NT Creator subscription.','offline_subscription_required');return a;}
+async function requireDownload(phone){return {allowed:true,owner:normPhone(phone)===OWNER};}
 function videoUrl(x){return String(x.videoUrl||x.mediaUrl||x.url||x.video||x.contentUrl||'').trim();}
 function isCloudinary(u){try{const x=new URL(u);return x.protocol==='https:'&&(x.hostname==='res.cloudinary.com'||x.hostname.endsWith('.res.cloudinary.com'));}catch{return false;}}
 router.get('/pack',asyncRoute(async(req,res)=>{await requireDownload(req.user.phone);const s=await db().collection('users').doc(req.user.phone).collection('offline').doc('pack').get();res.set('Cache-Control','no-store');res.json({pack:Number(s.data()?.pack||60),savedAt:s.data()?.savedAt?.toDate?.().toISOString?.()||null});}));

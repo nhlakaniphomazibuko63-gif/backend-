@@ -24,8 +24,8 @@ function route(path,sourceType,label){router.post(path,asyncRoute(async(req,res)
  res.status(result.duplicate?200:201).json(result);
 }));}
 // These endpoints are manual reconciliation endpoints. An ADMIN_PHONES user must only submit a
-// source reference after confirming that the corresponding Artists/subscription/LIVE payment settled.
+// source reference after confirming that the corresponding Artists/LIVE payment settled.
 route('/artists/settle','artists','Work with Artists');
-route('/subscriptions/settle','subscription','Subscription');
+
 route('/live/reward/settle','live_reward','LIVE reward');
 module.exports=router;
