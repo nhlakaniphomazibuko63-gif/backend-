@@ -107,6 +107,16 @@ router.patch('/:reelId/visibility',asyncRoute(async(req,res)=>{
  res.set('Cache-Control','no-store').json({ok:true,id:saved.id,visibility:savedData.visibility,privacy:savedData.privacy});
 }));
 
+router.patch('/:reelId/profile-settings',asyncRoute(async(req,res)=>{
+ const id=String(req.params.reelId||'');if(!id)throw httpError(400,'Reel ID is required.');
+ const ref=db().collection('reels').doc(id),snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');
+ const post=snap.data()||{};if(!reelOwnerMatches(post,req.user.phone,req.user.uid))throw httpError(403,'You can only change your own post.');
+ const patch={updatedAt:admin.firestore.FieldValue.serverTimestamp()};
+ if(Object.prototype.hasOwnProperty.call(req.body||{},'pinned'))patch.pinned=req.body.pinned===true;
+ if(Object.prototype.hasOwnProperty.call(req.body||{},'privacy')){const v=String(req.body.privacy||'').toLowerCase();if(!['public','private','only_me','followers','friends'].includes(v))throw httpError(400,'Invalid post privacy.');patch.privacy=['private','only_me'].includes(v)?'private':v;patch.visibility=['private','only_me'].includes(v)?'only_me':v;}
+ if(Object.keys(patch).length===1)throw httpError(400,'No post settings were supplied.');await ref.set(patch,{merge:true});res.set('Cache-Control','no-store').json({ok:true,id,pinned:patch.pinned,privacy:patch.privacy,visibility:patch.visibility});
+}));
+
 router.patch('/:reelId',asyncRoute(async(req,res)=>{
  const reelId=String(req.params.reelId||'');if(!reelId)throw httpError(400,'Reel ID is required.');
  const ref=getDb().collection('reels').doc(reelId),snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');
