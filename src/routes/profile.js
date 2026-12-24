@@ -32,4 +32,96 @@ router.post('/sounds/:id/save',asyncRoute(async(req,res)=>{const id=clean(req.pa
 router.post('/sounds/:id/register',asyncRoute(async(req,res)=>{const id=clean(req.params.id,150),name=clean(req.body.name,180),url=clean(req.body.url,2000);if(!id||!name||!url)throw httpError(400,'Sound ID, name and URL are required.');let parsed;try{parsed=new URL(url);}catch{throw httpError(400,'Invalid sound URL.');}if(parsed.protocol!=='https:')throw httpError(400,'Sound URL must use HTTPS.');await db().collection('sounds').doc(id).set({soundId:id,name,soundUrl:url,uses:admin.firestore.FieldValue.increment(1),updatedAt:ts()},{merge:true});await ownedUser(req).collection('usedSounds').doc(id).set({soundId:id,name,soundUrl:url,usedAt:ts()},{merge:true});res.json({ok:true,id});}));
 router.post('/sounds/:id/use',asyncRoute(async(req,res)=>{const id=clean(req.params.id,150),name=clean(req.body.name,180),url=clean(req.body.url,2000);if(!id||!url)throw httpError(400,'Sound ID and URL are required.');let parsed;try{parsed=new URL(url);}catch{throw httpError(400,'Invalid sound URL.');}if(parsed.protocol!=='https:')throw httpError(400,'Sound URL must use HTTPS.');const ref=ownedUser(req).collection('usedSounds').doc(id);await ref.set({soundId:id,name:name||'Sound',soundUrl:url,usedAt:ts()},{merge:true});await ownedUser(req).collection('listenedSounds').doc(id).set({soundId:id,name:name||'Sound',playedAt:ts()},{merge:true});res.json({ok:true,id});}));
 
+// Subscriptions are read only for the authenticated subscriber; supports the established root and per-user layouts.
+router.get('/subscriptions',asyncRoute(async(req,res)=>{
+  const who=normPhone(phone(req));
+  const local=who.startsWith('27')?'0'+who.slice(2):who;
+  const queries=[
+    db().collection('subscriptions').where('subscriberPhone','==',who).limit(200),
+    db().collection('subscriptions').where('subscriberPhone','==',local).limit(200),
+    db().collection('subscriptions').where('subscriberPhone','==','+'+who).limit(200),
+    db().collection('subscriptions').where('userPhone','==',who).limit(200),
+    db().collection('subscriptions').where('userPhone','==','+'+who).limit(200),
+    ownedUser(req).collection('subscriptions').limit(200)
+  ];
+  const results=await Promise.all(queries.map(q=>q.get().catch(()=>({docs:[]}))));
+  const map=new Map();
+  for(const result of results)for(const d of result.docs){
+    const data=d.data()||{};
+    if(data.subscriberPhone||data.userPhone||d.ref.parent.parent?.id===phone(req))map.set(d.ref.path,{id:d.id,...data});
+  }
+  const items=[...map.values()].sort((a,b)=>time(b.updatedAt||b.createdAt)-time(a.updatedAt||a.createdAt));
+  res.set('Cache-Control','no-store');res.json({items});
+}));
+function time(v){if(!v)return 0;if(typeof v.toMillis==='function')return v.toMillis();const n=Date.parse(v);return Number.isFinite(n)?n:0;}
+router.get('/interactions/:kind',asyncRoute(async(req,res)=>{const kind=String(req.params.kind);if(!['likedReels','savedReels','repostedReels'].includes(kind))throw httpError(400,'Invalid interaction list.');const s=await ownedUser(req).collection(kind).orderBy(kind==='repostedReels'?'repostedAt':kind==='likedReels'?'likedAt':'savedAt','desc').limit(300).get().catch(()=>ownedUser(req).collection(kind).limit(300).get());const out=[];for(const d of s.docs){const id=d.data().reelId||d.id,r=await db().collection('reels').doc(id).get();if(r.exists)out.push({id:r.id,...r.data()});}res.json({items:out});}));
+// Reposts are atomically mirrored to both the Reel edge and the user's Profile list.
+router.get('/reposts',asyncRoute(async(req,res)=>{const s=await ownedUser(req).collection('repostedReels').orderBy('repostedAt','desc').limit(200).get();const out=[];for(const d of s.docs){const id=d.data().reelId||d.id,r=await db().collection('reels').doc(id).get();if(r.exists)out.push({id:r.id,...r.data()});}res.json({items:out});}));
+router.post('/reposts/:reelId',asyncRoute(async(req,res)=>{const id=clean(req.params.reelId,150),r=db().collection('reels').doc(id),u=ownedUser(req),edge=r.collection('reposts').doc(phone(req)),mine=u.collection('repostedReels').doc(id);const initial=await r.get();if(!initial.exists)throw httpError(404,'Reel not found.');if(!await visibleTo(phone(req),initial.data(),req.user.uid))throw httpError(403,'You cannot repost this Reel.');let active=false;await db().runTransaction(async tx=>{const [rs,es]=await Promise.all([tx.get(r),tx.get(edge)]);if(!rs.exists)throw httpError(404,'Reel not found.');if(es.exists){tx.delete(edge);tx.delete(mine);tx.set(r,{repostsCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}else{tx.create(edge,{userPhone:phone(req),createdAt:ts()});tx.set(mine,{reelId:id,repostedAt:ts()});tx.set(r,{repostsCount:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;}});res.json({active});}));
+router.delete('/reposts/:reelId',asyncRoute(async(req,res)=>{const id=clean(req.params.reelId,150),r=db().collection('reels').doc(id),edge=r.collection('reposts').doc(phone(req)),mine=ownedUser(req).collection('repostedReels').doc(id);await db().runTransaction(async tx=>{const [rs,es]=await Promise.all([tx.get(r),tx.get(edge)]);if(es.exists){tx.delete(edge);tx.delete(mine);if(rs.exists)tx.set(r,{repostsCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}else tx.delete(mine);});res.json({ok:true,active:false});}));
+
+// Profile visitor history and people suggestions used by the v9 profile header.
+router.post('/users/:id/profile-view',asyncRoute(async(req,res)=>{
+ const target=normPhone(req.params.id),viewer=phone(req);if(!target)throw httpError(400,'Invalid NT profile.');
+ if(target===viewer)return res.json({ok:true,recorded:false});
+ const targetRef=db().collection('users').doc(target),viewerRef=db().collection('users').doc(viewer);
+ const [targetSnap,viewerSnap]=await Promise.all([targetRef.get(),viewerRef.get()]);if(!targetSnap.exists)throw httpError(404,'NT profile not found.');
+ const targetData=targetSnap.data()||{},viewerData=viewerSnap.data()||{};
+ if(targetData.profileViewsEnabled===false||String(targetData.profileViewsVisibility||'Everyone').toLowerCase()==='off')return res.json({ok:true,recorded:false,enabled:false});
+ const edge=targetRef.collection('profileViews').doc(viewer);
+ await db().runTransaction(async tx=>{tx.set(edge,{phone:viewer,name:String(viewerData.name||viewerData.displayName||viewer),username:String(viewerData.username||viewerData.userName||''),photo:String(viewerData.photo||viewerData.photoURL||viewerData.avatar||''),lastViewedAt:ts()},{merge:true});tx.set(targetRef,{profileViewsCount:admin.firestore.FieldValue.increment(1)},{merge:true});});
+ res.set('Cache-Control','no-store');res.json({ok:true,recorded:true});
+}));
+router.get('/users/:id/profile-views',asyncRoute(async(req,res)=>{
+ const target=normPhone(req.params.id);if(!target)throw httpError(400,'Invalid NT profile.');if(target!==phone(req))throw httpError(403,'Only the profile owner can view visitor history.');
+ const user=await db().collection('users').doc(target).get(),u=user.data()||{};if(u.profileViewsEnabled===false||String(u.profileViewsVisibility||'Everyone').toLowerCase()==='off')return res.json({enabled:false,count:0,items:[]});
+ const snap=await db().collection('users').doc(target).collection('profileViews').orderBy('lastViewedAt','desc').limit(200).get();
+ const items=snap.docs.map(d=>{const x=d.data()||{};return {id:d.id,...x,lastViewedAt:x.lastViewedAt?.toDate?.()?.toISOString?.()||x.lastViewedAt||null};});res.set('Cache-Control','no-store');res.json({enabled:true,count:Number(u.profileViewsCount??snap.size),items});
+}));
+router.get('/suggestions',asyncRoute(async(req,res)=>{
+ const me=phone(req),snap=await db().collection('users').limit(500).get();
+ const items=snap.docs.filter(d=>d.id!==me).map(d=>{const u=d.data()||{};return {phone:d.id,name:String(u.name||u.displayName||u.username||d.id),username:String(u.username||u.userName||u.handle||''),photo:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),followersCount:Number(u.followersCount||0)};}).filter(x=>x.username||x.name).sort((a,b)=>b.followersCount-a.followersCount).slice(0,40);
+ res.set('Cache-Control','no-store');res.json({items,suggestionsCount:items.length});
+}));
+// Public profile repost and liked lists; liked posts respect the user's privacy setting.
+router.get('/users/:id/reposts',asyncRoute(async(req,res)=>{
+ const target=normPhone(req.params.id);if(!target)throw httpError(400,'Invalid NT profile.');const user=await db().collection('users').doc(target).get();if(!user.exists)throw httpError(404,'NT profile not found.');
+ const privacy=String(user.data()?.repostsVisibility||'Everyone').toLowerCase();if(target!==phone(req)&&!['everyone','public'].includes(privacy))return res.json({items:[]});
+ const snap=await db().collection('users').doc(target).collection('repostedReels').orderBy('repostedAt','desc').limit(200).get(),items=[];
+ for(const edge of snap.docs){const id=edge.data().reelId||edge.id,r=await db().collection('reels').doc(id).get();if(r.exists&&!r.data()?.deleted&&await visibleTo(phone(req),r.data(),req.user.uid))items.push({id:r.id,...r.data()});}
+ res.set('Cache-Control','no-store');res.json({items});
+}));
+router.get('/users/:id/interactions/:kind',asyncRoute(async(req,res)=>{
+ const target=normPhone(req.params.id),kind=String(req.params.kind||'');if(!target)throw httpError(400,'Invalid NT profile.');if(kind!=='likedReels')throw httpError(400,'Unsupported public interaction list.');
+ const user=await db().collection('users').doc(target).get();if(!user.exists)throw httpError(404,'NT profile not found.');const isSelf=target===phone(req),privacy=String(user.data()?.likedVideosVisibility||'Only Me').toLowerCase();if(!isSelf&&!['everyone','public'].includes(privacy))throw httpError(403,'This user keeps liked posts private.');
+ const snap=await db().collection('users').doc(target).collection('likedReels').orderBy('likedAt','desc').limit(300).get().catch(()=>db().collection('users').doc(target).collection('likedReels').limit(300).get()),items=[];
+ for(const edge of snap.docs){const id=edge.data().reelId||edge.id,r=await db().collection('reels').doc(id).get();if(r.exists&&!r.data()?.deleted&&await visibleTo(phone(req),r.data(),req.user.uid))items.push({id:r.id,...r.data(),_liked:true});}
+ res.set('Cache-Control','no-store');res.json({items});
+}));
+router.get('/reel-state/:id',asyncRoute(async(req,res)=>{
+ const id=clean(req.params.id,150),u=ownedUser(req),r=db().collection('reels').doc(id);const [liked,saved,reposted]=await Promise.all([u.collection('likedReels').doc(id).get(),u.collection('savedReels').doc(id).get(),u.collection('repostedReels').doc(id).get()]);res.json({liked:liked.exists,saved:saved.exists,reposted:reposted.exists});
+}));
+// Username availability and assignment are server-validated and indexed transactionally.
+function validUsername(value){return /^[A-Za-z0-9_.]{3,30}$/.test(value);}
+router.get('/username/check',asyncRoute(async(req,res)=>{
+ const username=clean(req.query.username,30),key=username.toLowerCase();if(!validUsername(username))return res.json({available:false,valid:false});
+ const idx=await db().collection('usernames').doc(key).get();if(idx.exists&&normPhone(idx.data()?.phone)!==phone(req))return res.json({available:false,valid:true});
+ const users=await db().collection('users').limit(5000).get();const taken=users.docs.some(d=>d.id!==phone(req)&&String(d.data()?.username||d.data()?.userName||d.data()?.handle||'').replace(/^@/,'').toLowerCase()===key);
+ res.set('Cache-Control','no-store');res.json({available:!taken,valid:true});
+}));
+router.put('/username',asyncRoute(async(req,res)=>{
+ const username=clean(req.body.username,30),key=username.toLowerCase(),me=phone(req);if(!validUsername(username))throw httpError(400,'Username must be 3–30 letters, numbers, underscores or dots.');
+ const userRef=db().collection('users').doc(me),indexRef=db().collection('usernames').doc(key);
+ await db().runTransaction(async tx=>{
+  const [idx,userSnap,users]=await Promise.all([tx.get(indexRef),tx.get(userRef),tx.get(db().collection('users').limit(5000))]);
+  if(idx.exists&&normPhone(idx.data()?.phone)!==me)throw httpError(409,'That username is already taken.');
+  const taken=users.docs.some(d=>d.id!==me&&String(d.data()?.username||d.data()?.userName||d.data()?.handle||'').replace(/^@/,'').toLowerCase()===key);
+  if(taken)throw httpError(409,'That username is already taken.');
+  const old=String(userSnap.data()?.username||userSnap.data()?.userName||userSnap.data()?.handle||'').replace(/^@/,'').toLowerCase();
+  if(old&&old!==key){const oldRef=db().collection('usernames').doc(old),oldSnap=await tx.get(oldRef);if(oldSnap.exists&&normPhone(oldSnap.data()?.phone)===me)tx.delete(oldRef);}
+  tx.set(indexRef,{phone:me,username,updatedAt:ts()},{merge:true});tx.set(userRef,{username,userName:username,handle:username,updatedAt:ts()},{merge:true});
+ });
+ res.set('Cache-Control','no-store');res.json({ok:true,username});
+}));
+
 module.exports=router;
