@@ -71,6 +71,45 @@ async function listPeople(req,res,kind){
   }
   res.set('Cache-Control','no-store');res.json({items,count:items.length});
 }
+
+// Profile discovery and privacy-aware profile-view history.
+router.get('/users/suggestions',asyncRoute(async(req,res)=>{
+ const me=req.user.phone,followingSnap=await db().collection('users').doc(me).collection('following').limit(500).get();
+ const following=new Set(followingSnap.docs.map(d=>normPhone(d.id||d.data()?.phone)).filter(Boolean));
+ const blockedSnap=await db().collection('users').doc(me).collection('blockedUsers').limit(500).get().catch(()=>({docs:[]}));
+ const blocked=new Set(blockedSnap.docs.map(d=>normPhone(d.id||d.data()?.phone)).filter(Boolean));
+ const snap=await db().collection('users').limit(120).get();
+ const items=snap.docs.map(d=>({id:normPhone(d.data()?.phone||d.data()?.phoneNumber||d.id),data:d.data()||{}})).filter(x=>x.id&&/^\d{8,15}$/.test(x.id)&&x.id!==me&&!following.has(x.id)&&!blocked.has(x.id)).slice(0,60).map(x=>({phone:x.id,name:String(x.data.name||x.data.displayName||x.data.username||x.id),username:String(x.data.username||x.data.userName||x.data.handle||''),photo:String(x.data.photo||x.data.photoURL||x.data.avatar||x.data.profilePhoto||''),followersCount:Number(x.data.followersCount||0)}));
+ res.set('Cache-Control','no-store');res.json({items,suggestionsCount:items.length});
+}));
+router.post('/users/:id/profile-view',asyncRoute(async(req,res)=>{
+ const target=normPhone(req.params.id),viewer=req.user.phone;
+ if(!target||target===viewer) return res.json({recorded:false,self:true});
+ const [targetSnap,viewerSnap]=await Promise.all([findUserDoc(target),findUserDoc(viewer)]);
+ if(!targetSnap)throw httpError(404,'Profile not found.');
+ const targetData=targetSnap.data()||{},viewerData=viewerSnap?.data()||{};
+ if(targetData.profileViewHistoryEnabled===false||viewerData.profileViewHistoryEnabled===false){return res.json({recorded:false,privacy:true,count:Number(targetData.profileViewsCount||0)});}
+ const edge=targetSnap.ref.collection('profileViews').doc(viewer);
+ let count=Number(targetData.profileViewsCount||0);
+ await db().runTransaction(async tx=>{
+  const [edgeSnap,userFresh]=await Promise.all([tx.get(edge),tx.get(targetSnap.ref)]);
+  const current=Number(userFresh.data()?.profileViewsCount||0);
+  tx.set(edge,{viewerPhone:viewer,viewCount:admin.firestore.FieldValue.increment(1),firstViewedAt:edgeSnap.exists?(edgeSnap.data()?.firstViewedAt||admin.firestore.FieldValue.serverTimestamp()):admin.firestore.FieldValue.serverTimestamp(),lastViewedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
+  tx.set(targetSnap.ref,{profileViewsCount:admin.firestore.FieldValue.increment(1)},{merge:true});
+  count=current+1;
+ });
+ res.json({recorded:true,count});
+}));
+router.get('/users/:id/profile-views',asyncRoute(async(req,res)=>{
+ const target=normPhone(req.params.id);if(!target||target!==req.user.phone)throw httpError(403,'You can view profile visitors only for your own account.');
+ const owner=await findUserDoc(target);if(!owner)throw httpError(404,'Profile not found.');
+ const data=owner.data()||{};if(data.profileViewHistoryEnabled===false)return res.json({enabled:false,count:Number(data.profileViewsCount||0),items:[]});
+ const snap=await owner.ref.collection('profileViews').orderBy('lastViewedAt','desc').limit(300).get();
+ const items=[];
+ for(const d of snap.docs){const who=normPhone(d.id||d.data()?.viewerPhone);if(!who)continue;const person=await findUserDoc(who),u=person?.data()||{};items.push({phone:who,name:String(u.name||u.displayName||u.username||who),username:String(u.username||u.userName||u.handle||''),photo:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),lastViewedAt:d.data()?.lastViewedAt?.toDate?.().toISOString?.()||null,viewCount:Number(d.data()?.viewCount||1)});}
+ res.set('Cache-Control','no-store');res.json({enabled:true,count:Number(data.profileViewsCount||0),items});
+}));
+
 router.get('/users/:id/followers',asyncRoute((req,res)=>listPeople(req,res,'followers')));
 router.get('/users/:id/following',asyncRoute((req,res)=>listPeople(req,res,'following')));
 async function setFollow(req,res,following){
@@ -109,9 +148,13 @@ async function toggleSubcollection(req,res,kind,countField) {
   const initial = await reelRef.get(); if(!initial.exists) throw httpError(404,'Reel not found.');
   if(!await canSeeReel(req.user.phone,initial.data())) throw httpError(403,'You cannot interact with this Reel.');
   await db().runTransaction(async tx=>{const [r,e]=await Promise.all([tx.get(reelRef),tx.get(edge)]);if(!r.exists)throw httpError(404,'Reel not found.');
+    const reelData=r.data()||{},owner=normPhone(reelData.userId||reelData.userPhone||reelData.authorId),ownerRef=owner?db().collection('users').doc(owner):null;
+    const ownerSnap=ownerRef&&kind==='likes'?await tx.get(ownerRef):null;
     const userEdge=db().collection('users').doc(req.user.phone).collection(kind==='likes'?'likedReels':'savedReels').doc(reelId);
+    const delta=e.exists?-1:1;
     if(e.exists){tx.delete(edge);tx.delete(userEdge);tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(-1)},{merge:true});}
     else{tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(userEdge,{reelId, [kind==='likes'?'likedAt':'savedAt']:admin.firestore.FieldValue.serverTimestamp()});tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;}
+    if(ownerRef&&ownerSnap&&owner!==req.user.phone){const current=Math.max(0,Number(ownerSnap.data()?.likesCount||0));tx.set(ownerRef,{likesCount:Math.max(0,current+delta)},{merge:true});}
   }); res.json({active});
 }
 router.post('/reels/:reelId/view',asyncRoute(async(req,res)=>{

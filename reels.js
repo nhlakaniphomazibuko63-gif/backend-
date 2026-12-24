@@ -66,11 +66,27 @@ router.post('/',asyncRoute(async(req,res)=>{
  const ref=await db().collection('reels').add(data);console.log(`Reel saved to reels/${ref.id} by ${req.user.phone}, privacy=${privacy}`);res.status(201).json({id:ref.id,...data});
 }));
 
+router.patch('/:reelId/profile-settings',asyncRoute(async(req,res)=>{
+ const ref=db().collection('reels').doc(String(req.params.reelId||'')),snap=await ref.get();if(!snap.exists)throw httpError(404,'Post not found.');const data=snap.data()||{};if(normPhone(data.userId||data.userPhone||data.authorId)!==req.user.phone)throw httpError(403,'Only the owner can change this post.');
+ const patch={updatedAt:admin.firestore.FieldValue.serverTimestamp()};if(typeof req.body.pinned==='boolean')patch.pinned=req.body.pinned;
+ if(req.body.privacy!==undefined){const allowed={public:'public',followers:'followers',friends:'friends',private:'private','only_me':'private'};const privacy=allowed[String(req.body.privacy).toLowerCase()];if(!privacy)throw httpError(400,'Invalid post privacy.');patch.privacy=privacy;patch.visibility=privacy==='private'?'only_me':privacy;}
+ await ref.set(patch,{merge:true});res.json({ok:true,...patch});
+}));
+
 router.delete('/:reelId',asyncRoute(async(req,res)=>{
  const ref=getDb().collection('reels').doc(req.params.reelId);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');const data=snap.data();if(normPhone(data.userId||data.userPhone)!==req.user.phone)throw httpError(403,'You can only delete your own post.');
+ const ownerRef=db().collection('users').doc(req.user.phone),ownerSnap=await ownerRef.get(),removedLikes=Math.max(0,Number(data.likesCount||data.likes||0));
  const mediaUrl=String(data.media||data.videoUrl||data.imageUrl||'');const inferred=(()=>{try{const u=new URL(mediaUrl);if(u.hostname!=='res.cloudinary.com')return '';const m=u.pathname.match(/\/(?:image|video|raw)\/upload\/(?:v\d+\/)?(.+)$/);return m?m[1].replace(/\.[A-Za-z0-9]+$/,''):'';}catch{return '';}})();const publicId=String(data.cloudinaryPublicId||inferred);const resource=['image','video','raw'].includes(data.cloudinaryResourceType)?data.cloudinaryResourceType:(mediaUrl.includes('/image/upload/')?'image':data.type==='photo'?'image':'video');
  // Remove media first. If this fails, retain the Firestore post so it is not orphaned.
  if(publicId)await cloudinaryDestroy(publicId,resource);
- await ref.delete();res.json({ok:true,deletedId:req.params.reelId});
+ // Remove mirrored references so the deleted post cannot reappear in saved, liked or reposted lists.
+ const users=await db().collection('users').get();
+ for(let i=0;i<users.docs.length;i+=150){const batch=db().batch();for(const userDoc of users.docs.slice(i,i+150)){for(const col of ['savedReels','likedReels','repostedReels'])batch.delete(userDoc.ref.collection(col).doc(req.params.reelId));}await batch.commit();}
+ const collectionItems=await db().collectionGroup('items').where('reelId','==',req.params.reelId).get().catch(()=>({docs:[]}));
+ for(let i=0;i<collectionItems.docs.length;i+=400){const batch=db().batch();collectionItems.docs.slice(i,i+400).forEach(d=>batch.delete(d.ref));await batch.commit();}
+ // Delete all Reel subcollections (likes, comments, shares, views, saves, reposts, gifts).
+ await db().recursiveDelete(ref);
+ if(removedLikes>0){const total=Math.max(0,Number(ownerSnap.data()?.likesCount||0)-removedLikes);await ownerRef.set({likesCount:total,updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});}
+ res.json({ok:true,deletedId:req.params.reelId});
 }));
 module.exports=router;
