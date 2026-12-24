@@ -16,6 +16,9 @@ async function requireFirebaseUser(req, _res, next) {
     if (phone !== normPhone('0634557784') && (account.accountStatus === 'banned' || account.banned === true || account.suspended === true)) throw httpError(403, 'This NT account is suspended. Contact NT support.', 'account_suspended');
     req.user = { uid: decoded.uid, phone, claims: decoded };
     next();
-  } catch (e) { next(e.status ? e : httpError(401, 'Your session is invalid or expired. Please sign in again.', 'invalid_token')); }
+  } catch (e) {
+    if (!e.status) console.warn('[NT Auth] Firebase ID token rejected:', e.code || e.message || 'unknown');
+    next(e.status ? e : httpError(401, 'Your session is invalid or expired. Please sign in again.', 'invalid_token'));
+  }
 }
 module.exports = { requireFirebaseUser };
