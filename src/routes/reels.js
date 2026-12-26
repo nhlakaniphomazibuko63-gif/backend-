@@ -16,13 +16,15 @@ function reelOwnerMatches(item,viewerPhone,viewerUid){
  const phone=normPhone(viewerPhone);
  // Prefer explicit phone identity. A shared Firebase UID must never make two
  // different phone/PIN accounts owners of one another's Reels.
- const explicitPhones=[item.authorPhone,item.ownerPhone,item.userPhone,item.phone]
+ const explicitPhones=[item.authorPhone,item.ownerPhone,item.userPhone,item.phone,item.creatorPhone,item.phoneNumber]
   .filter(v=>v!==undefined&&v!==null&&String(v).trim());
- const legacyIds=[item.authorId,item.ownerId,item.userId]
+ const legacyIds=[item.authorId,item.ownerId,item.userId,item.creatorId,item.createdBy]
   .filter(v=>v!==undefined&&v!==null&&String(v).trim());
- const phoneLike=v=>{const digits=String(v).replace(/\D/g,'');return digits.length>=9&&digits.length<=15;};
+ const phoneDigits=v=>String(v??'').replace(/\D/g,'');
+ const phoneLike=v=>{const digits=phoneDigits(v);return digits.length>=9&&digits.length<=15;};
+ const samePhone=v=>{const candidate=normPhone(v),raw=phoneDigits(v);if(candidate&&candidate===phone)return true;const viewerDigits=phoneDigits(phone);return (raw.length===9&&viewerDigits.startsWith('27')&&viewerDigits.slice(-9)===raw)||(viewerDigits.length===9&&candidate.startsWith('27')&&candidate.slice(-9)===viewerDigits);};
  const phoneCandidates=[...explicitPhones,...legacyIds.filter(phoneLike)];
- if(phoneCandidates.length) return !!phone&&phoneCandidates.some(v=>normPhone(v)===phone);
+ if(phoneCandidates.length) return !!phone&&phoneCandidates.some(samePhone);
  // UID fallback is allowed only for legacy records with no phone identity at all.
  return !!viewerUid&&[item.uid,item.authorId,item.ownerId,item.userId].some(v=>String(v||'')===String(viewerUid));
 }
@@ -145,6 +147,26 @@ router.delete('/:reelId',asyncRoute(async(req,res)=>{
  for(const collection of ['notifications','userNotifications']){
   try{await deleteQueryPages(db().collection(collection).where('reelId','==',reelId));}catch(err){console.warn('[reel-delete] Notification cleanup skipped for',collection,err.message);}
  }
+ // Interaction documents are keyed by the Reel ID (not all legacy records
+ // contain a reelId field), so remove those user-level edges explicitly.
+ try{
+  const users=await db().collection('users').select().get();
+  for(let i=0;i<users.docs.length;i+=400){
+   const batch=db().batch();
+   for(const userDoc of users.docs.slice(i,i+400)){
+    for(const collection of ['likedReels','savedReels','repostedReels'])batch.delete(userDoc.ref.collection(collection).doc(reelId));
+   }
+   await batch.commit();
+  }
+ }catch(err){console.warn('[reel-delete] User interaction cleanup skipped:',err.message);}
+ // Remove collection references and keep collection item counts in sync.
+ try{
+  const refs=await db().collectionGroup('items').where('reelId','==',reelId).get();
+  const counts=new Map();
+  for(const itemDoc of refs.docs){const parent=itemDoc.ref.parent.parent;if(parent)counts.set(parent.path,{ref:parent,count:(counts.get(parent.path)?.count||0)+1});}
+  for(let i=0;i<refs.docs.length;i+=400){const batch=db().batch();refs.docs.slice(i,i+400).forEach(d=>batch.delete(d.ref));await batch.commit();}
+  for(const {ref,count} of counts.values())await ref.set({itemCount:admin.firestore.FieldValue.increment(-count),updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
+ }catch(err){console.warn('[reel-delete] Collection reference cleanup skipped:',err.message);}
  if(typeof db().recursiveDelete==='function')await db().recursiveDelete(ref);
  else {
   // Fallback for older Admin SDKs: remove known nested engagement trees in pages.
