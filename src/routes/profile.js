@@ -9,6 +9,19 @@ const ts=()=>admin.firestore.FieldValue.serverTimestamp();
 const clean=(v,n=300)=>String(v??'').trim().slice(0,n);
 async function visibleTo(viewer,reel,viewerUid=''){const candidates=[reel.ownerId,reel.userId,reel.authorId,reel.userPhone,reel.ownerPhone,reel.uid].filter(Boolean).map(String);if(candidates.some(v=>v===String(viewerUid||'')||(normPhone(v)&&normPhone(v)===viewer)))return true;if(['only_me','only-me','private'].includes(String(reel.visibility||'').toLowerCase()))return false;const owner=normPhone(reel.userId||reel.userPhone||reel.authorId||reel.ownerPhone);if(!owner)return false;const p=String(reel.privacy||'public').toLowerCase();if(p==='public')return true;if(['private','only_me','only-me'].includes(p))return false;if(['followers','followers_only'].includes(p))return (await db().collection('users').doc(owner).collection('followers').doc(viewer).get()).exists;if(['friends','friends_only'].includes(p)){const [a,b]=await Promise.all([db().collection('users').doc(viewer).collection('contacts').doc(owner).get(),db().collection('users').doc(owner).collection('contacts').doc(viewer).get()]);return a.exists&&b.exists;}return false;}
 function ownedUser(req){return db().collection('users').doc(phone(req));}
+
+// Update the signed-in user's public profile fields. Text is stored as Unicode,
+// so emoji in names and bios are preserved without lossy sanitisation.
+router.put('/me',asyncRoute(async(req,res)=>{
+ const me=phone(req),ref=ownedUser(req),body=req.body||{};
+ const patch={updatedAt:ts()};
+ if(Object.prototype.hasOwnProperty.call(body,'name')){const name=String(body.name??'').trim().slice(0,80);if(!name)throw httpError(400,'Name is required.');patch.name=name;patch.displayName=name;patch.realName=name;}
+ if(Object.prototype.hasOwnProperty.call(body,'bio')){const bio=String(body.bio??'').trim().slice(0,500);patch.bio=bio;patch.about=bio;}
+ if(Object.prototype.hasOwnProperty.call(body,'link')){patch.link=String(body.link??'').trim().slice(0,1000);patch.website=patch.link;}
+ if(Object.prototype.hasOwnProperty.call(body,'photo')){const photo=String(body.photo??'').trim().slice(0,2000);patch.photo=photo;patch.photoURL=photo;patch.avatar=photo;patch.profilePhoto=photo;}
+ await ref.set(patch,{merge:true});
+ res.set('Cache-Control','no-store');res.json({ok:true,profile:{...patch,phone:me}});
+}));
 // Drafts: every operation is scoped to the verified Firebase phone identity.
 router.get('/drafts',asyncRoute(async(req,res)=>{const s=await ownedUser(req).collection('drafts').orderBy('updatedAt','desc').limit(200).get();res.json({items:s.docs.map(d=>({id:d.id,...d.data()}))});}));
 router.post('/drafts',asyncRoute(async(req,res)=>{const data={...req.body};delete data.id;delete data.userPhone;delete data.ownerPhone;data.title=clean(data.title||data.text||data.caption,2200);data.updatedAt=ts();data.createdAt=ts();data.status='draft';data.ownerPhone=phone(req);const ref=await ownedUser(req).collection('drafts').add(data);res.status(201).json({id:ref.id,...data});}));
@@ -83,19 +96,36 @@ router.post('/users/:id/profile-view',asyncRoute(async(req,res)=>{
  const targetData=targetSnap.data()||{},viewerData=viewerSnap.data()||{};
  if(targetData.profileViewsEnabled===false||String(targetData.profileViewsVisibility||'Everyone').toLowerCase()==='off')return res.json({ok:true,recorded:false,enabled:false});
  const edge=targetRef.collection('profileViews').doc(viewer);
- await db().runTransaction(async tx=>{tx.set(edge,{phone:viewer,name:String(viewerData.name||viewerData.displayName||viewer),username:String(viewerData.username||viewerData.userName||''),photo:String(viewerData.photo||viewerData.photoURL||viewerData.avatar||''),lastViewedAt:ts()},{merge:true});tx.set(targetRef,{profileViewsCount:admin.firestore.FieldValue.increment(1)},{merge:true});});
+ await db().runTransaction(async tx=>{const prior=await tx.get(edge);tx.set(edge,{phone:viewer,name:String(viewerData.name||viewerData.displayName||viewer),username:String(viewerData.username||viewerData.userName||''),photo:String(viewerData.photo||viewerData.photoURL||viewerData.avatar||''),lastViewedAt:ts()},{merge:true});if(!prior.exists)tx.set(targetRef,{profileViewsCount:admin.firestore.FieldValue.increment(1)},{merge:true});});
  res.set('Cache-Control','no-store');res.json({ok:true,recorded:true});
 }));
 router.get('/users/:id/profile-views',asyncRoute(async(req,res)=>{
  const target=normPhone(req.params.id);if(!target)throw httpError(400,'Invalid NT profile.');if(target!==phone(req))throw httpError(403,'Only the profile owner can view visitor history.');
  const user=await db().collection('users').doc(target).get(),u=user.data()||{};if(u.profileViewsEnabled===false||String(u.profileViewsVisibility||'Everyone').toLowerCase()==='off')return res.json({enabled:false,count:0,items:[]});
  const snap=await db().collection('users').doc(target).collection('profileViews').orderBy('lastViewedAt','desc').limit(200).get();
- const items=snap.docs.map(d=>{const x=d.data()||{};return {id:d.id,...x,lastViewedAt:x.lastViewedAt?.toDate?.()?.toISOString?.()||x.lastViewedAt||null};});res.set('Cache-Control','no-store');res.json({enabled:true,count:Number(u.profileViewsCount??snap.size),items});
+ const items=snap.docs.map(d=>{const x=d.data()||{};return {id:d.id,...x,lastViewedAt:x.lastViewedAt?.toDate?.()?.toISOString?.()||x.lastViewedAt||null};});
+ const seenAt=time(u.profileViewsSeenAt),unreadCount=snap.docs.filter(d=>time(d.data()?.lastViewedAt)>seenAt).length;
+ res.set('Cache-Control','no-store');res.json({enabled:true,count:Number(u.profileViewsCount??snap.size),unreadCount,items});
+}));
+router.post('/users/:id/profile-views/seen',asyncRoute(async(req,res)=>{
+ const target=normPhone(req.params.id);if(!target)throw httpError(400,'Invalid NT profile.');if(target!==phone(req))throw httpError(403,'Only the profile owner can mark profile views as seen.');
+ await db().collection('users').doc(target).set({profileViewsSeenAt:ts()},{merge:true});
+ res.set('Cache-Control','no-store');res.json({ok:true,unreadCount:0});
 }));
 router.get('/suggestions',asyncRoute(async(req,res)=>{
- const me=phone(req),snap=await db().collection('users').limit(500).get();
- const items=snap.docs.filter(d=>d.id!==me).map(d=>{const u=d.data()||{};return {phone:d.id,name:String(u.name||u.displayName||u.username||d.id),username:String(u.username||u.userName||u.handle||''),photo:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),followersCount:Number(u.followersCount||0)};}).filter(x=>x.username||x.name).sort((a,b)=>b.followersCount-a.followersCount).slice(0,40);
- res.set('Cache-Control','no-store');res.json({items,suggestionsCount:items.length});
+ const me=phone(req),mine=await ownedUser(req).get(),mineData=mine.data()||{};
+ let seenAt=time(mineData.suggestionsSeenAt);
+ // First visit establishes a baseline; existing accounts are not reported as new.
+ if(!seenAt){seenAt=Date.now();await ownedUser(req).set({suggestionsSeenAt:admin.firestore.Timestamp.fromMillis(seenAt)},{merge:true});}
+ const snap=await db().collection('users').limit(500).get();
+ const all=snap.docs.filter(d=>d.id!==me).map(d=>{const u=d.data()||{};return {phone:d.id,name:String(u.name||u.displayName||u.username||d.id),username:String(u.username||u.userName||u.handle||''),photo:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),followersCount:Number(u.followersCount||0),createdAt:u.createdAt||u.joinedAt||u.createdOn||null};}).filter(x=>x.username||x.name);
+ const items=all.sort((a,b)=>b.followersCount-a.followersCount).slice(0,40);
+ const suggestionsCount=all.filter(x=>time(x.createdAt)>seenAt).length;
+ res.set('Cache-Control','no-store');res.json({items,suggestionsCount});
+}));
+router.post('/suggestions/seen',asyncRoute(async(req,res)=>{
+ await ownedUser(req).set({suggestionsSeenAt:ts()},{merge:true});
+ res.set('Cache-Control','no-store');res.json({ok:true,suggestionsCount:0});
 }));
 // Public profile repost and liked lists; liked posts respect the user's privacy setting.
 router.get('/users/:id/reposts',asyncRoute(async(req,res)=>{
