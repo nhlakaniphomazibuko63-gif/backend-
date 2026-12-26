@@ -113,19 +113,53 @@ router.post('/users/:id/profile-views/seen',asyncRoute(async(req,res)=>{
  res.set('Cache-Control','no-store');res.json({ok:true,unreadCount:0});
 }));
 router.get('/suggestions',asyncRoute(async(req,res)=>{
- const me=phone(req),mine=await ownedUser(req).get(),mineData=mine.data()||{};
- let seenAt=time(mineData.suggestionsSeenAt);
- // First visit establishes a baseline; existing accounts are not reported as new.
- if(!seenAt){seenAt=Date.now();await ownedUser(req).set({suggestionsSeenAt:admin.firestore.Timestamp.fromMillis(seenAt)},{merge:true});}
- const snap=await db().collection('users').limit(500).get();
- const all=snap.docs.filter(d=>d.id!==me).map(d=>{const u=d.data()||{};return {phone:d.id,name:String(u.name||u.displayName||u.username||d.id),username:String(u.username||u.userName||u.handle||''),photo:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),followersCount:Number(u.followersCount||0),createdAt:u.createdAt||u.joinedAt||u.createdOn||null};}).filter(x=>x.username||x.name);
- const items=all.sort((a,b)=>b.followersCount-a.followersCount).slice(0,40);
- const suggestionsCount=all.filter(x=>time(x.createdAt)>seenAt).length;
- res.set('Cache-Control','no-store');res.json({items,suggestionsCount});
+ const me=phone(req),mineRef=ownedUser(req),mineSnap=await mineRef.get(),mineData=mineSnap.data()||{};
+ const [usersSnap,myFollowingSnap,dismissedSnap,seenSnap]=await Promise.all([
+  db().collection('users').limit(500).get(),
+  mineRef.collection('following').limit(500).get(),
+  mineRef.collection('dismissedSuggestions').get(),
+  mineRef.collection('seenSuggestions').get()
+ ]);
+ const myFollowing=new Set(myFollowingSnap.docs.map(d=>normPhone(d.id)||normPhone(d.data()?.phone)).filter(Boolean));
+ const dismissed=new Set(dismissedSnap.docs.map(d=>normPhone(d.id)||normPhone(d.data()?.phone)).filter(Boolean));
+ const seen=new Set(seenSnap.docs.map(d=>normPhone(d.id)||normPhone(d.data()?.phone)).filter(Boolean));
+ const candidates=usersSnap.docs.filter(d=>d.id!==me&&!dismissed.has(normPhone(d.id))).map(d=>({doc:d,data:d.data()||{}})).filter(x=>!x.data.deleted&&!x.data.banned&&!x.data.suspended);
+ const items=[];
+ // Only recommend real accounts with a verifiable relationship: they follow you,
+ // or they are followed by one or more people you already follow.
+ for(const candidate of candidates){
+  const target=normPhone(candidate.doc.id);if(!target||myFollowing.has(target))continue;
+  const followerSnap=await db().collection('users').doc(target).collection('followers').limit(500).get().catch(()=>({docs:[]}));
+  const followerIds=new Set(followerSnap.docs.map(d=>normPhone(d.id)||normPhone(d.data()?.phone)).filter(Boolean));
+  const followsYou=followerIds.has(me),mutual=[...myFollowing].filter(id=>id!==target&&followerIds.has(id));
+  if(!followsYou&&!mutual.length)continue;
+  const u=candidate.data;
+  let reason=followsYou?'Follows you':(mutual.length>1?`${mutual.length} mutual followers`:'Followed by @'+String((usersSnap.docs.find(d=>normPhone(d.id)===mutual[0])?.data()?.username)||mutual[0]).replace(/^@/,''));
+  items.push({phone:target,name:String(u.name||u.displayName||u.realName||'NT User'),username:String(u.username||u.userName||u.handle||''),photo:String(u.photo||u.photoURL||u.avatar||u.profilePhoto||''),followersCount:Number(u.followersCount||0),reason});
+ }
+ items.sort((a,b)=>b.followersCount-a.followersCount);
+ const visible=items.slice(0,40),activeRef=mineRef.collection('activeSuggestions');
+ const batch=db().batch();visible.forEach(x=>batch.set(activeRef.doc(x.phone),{phone:x.phone,updatedAt:ts()},{merge:true}));
+ // Existing suggestions on an older account are a baseline, not a notification.
+ let unreadCount=0;
+ if(mineData.suggestionsBaselineDone!==true){visible.forEach(x=>batch.set(mineRef.collection('seenSuggestions').doc(x.phone),{phone:x.phone,seenAt:ts()},{merge:true}));batch.set(mineRef,{suggestionsBaselineDone:true},{merge:true});}
+ else unreadCount=visible.filter(x=>!seen.has(x.phone)).length;
+ await batch.commit();
+ res.set('Cache-Control','no-store');res.json({items:visible,suggestionsCount:unreadCount});
 }));
 router.post('/suggestions/seen',asyncRoute(async(req,res)=>{
- await ownedUser(req).set({suggestionsSeenAt:ts()},{merge:true});
+ const mineRef=ownedUser(req),active=await mineRef.collection('activeSuggestions').get(),batch=db().batch();
+ active.docs.forEach(d=>batch.set(mineRef.collection('seenSuggestions').doc(d.id),{phone:d.id,seenAt:ts()},{merge:true}));
+ batch.set(mineRef,{suggestionsBaselineDone:true},{merge:true});await batch.commit();
  res.set('Cache-Control','no-store');res.json({ok:true,suggestionsCount:0});
+}));
+router.post('/suggestions/:id/dismiss',asyncRoute(async(req,res)=>{
+ const target=normPhone(req.params.id);if(!target||target===phone(req))throw httpError(400,'Invalid suggestion account.');
+ const mineRef=ownedUser(req),batch=db().batch();
+ batch.set(mineRef.collection('dismissedSuggestions').doc(target),{phone:target,dismissedAt:ts()},{merge:true});
+ batch.delete(mineRef.collection('activeSuggestions').doc(target));
+ await batch.commit();
+ res.set('Cache-Control','no-store');res.json({ok:true,dismissed:true});
 }));
 // Public profile repost and liked lists; liked posts respect the user's privacy setting.
 router.get('/users/:id/reposts',asyncRoute(async(req,res)=>{
