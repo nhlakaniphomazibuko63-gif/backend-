@@ -91,18 +91,22 @@ router.get('/subscriptions',asyncRoute(async(req,res)=>{
 function time(v){if(!v)return 0;if(typeof v.toMillis==='function')return v.toMillis();const n=Date.parse(v);return Number.isFinite(n)?n:0;}
 router.get('/interactions/:kind',asyncRoute(async(req,res)=>{
  const kind=String(req.params.kind);if(!['likedReels','savedReels','repostedReels'].includes(kind))throw httpError(400,'Invalid interaction list.');
- const ref=ownedUser(req).collection(kind),order=kind==='repostedReels'?'repostedAt':kind==='likedReels'?'likedAt':'savedAt';let s;
- try{s=await ref.orderBy(order,'desc').limit(300).get();}catch(_){s=await ref.limit(300).get();}
- const out=[],stale=[];
- for(const edge of s.docs){
-  const id=String(edge.data()?.reelId||edge.id),r=await db().collection('reels').doc(id).get();
-  if(!r.exists){stale.push(edge.ref);continue;}
-  const post=r.data()||{},privacy=String(post.privacy||post.visibility||'public').toLowerCase().replace(/[ -]/g,'_');
-  if(post.deleted||post.hidden===true||['private','only_me','only-me'].includes(privacy)||!await visibleTo(phone(req),post,req.user.uid)){stale.push(edge.ref);continue;}
-  out.push({id:r.id,...post,...(kind==='repostedReels'?{_repostedByMe:true,repostedByMe:true}:{}),...(kind==='likedReels'?{_liked:true}:{}),...(kind==='savedReels'?{_saved:true}:{})});
+ const ref=ownedUser(req).collection(kind),order=kind==='repostedReels'?'repostedAt':kind==='likedReels'?'likedAt':'savedAt';
+ // Read every page so legacy orphaned edges beyond the first 300 are also cleaned
+ // automatically on the first open of the corresponding profile tab.
+ let cursor=null;const out=[],stale=[];
+ while(true){let q=ref.orderBy(order,'desc').limit(300);if(cursor)q=q.startAfter(cursor);let snap;try{snap=await q.get();}catch(_){let fallback=ref.limit(300);if(cursor)fallback=fallback.startAfter(cursor);snap=await fallback.get();}
+  if(snap.empty)break;cursor=snap.docs[snap.docs.length-1];
+  const checked=await Promise.all(snap.docs.map(async edge=>{const id=String(edge.data()?.reelId||edge.id),r=await db().collection('reels').doc(id).get();if(!r.exists)return {edge,stale:true};const post=r.data()||{},privacy=String(post.privacy||post.visibility||'public').toLowerCase().replace(/[ -]/g,'_');if(post.deleted||post.hidden===true||['private','only_me','only-me'].includes(privacy)||!await visibleTo(phone(req),post,req.user.uid))return {edge,stale:true};return {edge,item:{id:r.id,...post,...(kind==='repostedReels'?{_repostedByMe:true,repostedByMe:true}:{}),...(kind==='likedReels'?{_liked:true}:{}),...(kind==='savedReels'?{_saved:true}:{})}};}));
+  for(const x of checked){if(x.stale)stale.push(x.edge.ref);else out.push(x.item);}if(snap.size<300)break;
  }
- if(stale.length){const batch=db().batch();stale.forEach(r=>batch.delete(r));await batch.commit();}
- res.set('Cache-Control','no-store');res.json({items:out});
+ for(let i=0;i<stale.length;i+=400){const batch=db().batch();stale.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();}
+ // A deleted reel can also remain in a collection even when its saved edge is gone.
+ if(kind==='savedReels'){
+  const collections=await ownedUser(req).collection('collections').limit(300).get();
+  for(const c of collections.docs){const itemsRef=c.ref.collection('items');let pageCursor=null,removed=0;while(true){let q=itemsRef.limit(400);if(pageCursor)q=q.startAfter(pageCursor);const page=await q.get();if(page.empty)break;pageCursor=page.docs[page.docs.length-1];const staleDocs=[];for(const edge of page.docs){const id=String(edge.data()?.reelId||edge.id);if(!out.some(x=>String(x.id)===id)){const r=await db().collection('reels').doc(id).get();if(!r.exists||r.data()?.deleted||r.data()?.hidden===true)staleDocs.push(edge.ref);}}for(let i=0;i<staleDocs.length;i+=400){const batch=db().batch();staleDocs.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();removed+=staleDocs.slice(i,i+400).length;}if(page.size<400)break;}if(removed){const remaining=await itemsRef.get();await c.ref.set({itemCount:remaining.size,updatedAt:ts()},{merge:true});}}
+ }
+ res.set('Cache-Control','no-store');res.json({items:out,removedOrphans:stale.length});
 }));
 // Owner-scoped profile content. These routes deliberately query the canonical
 // owner identity and never expose another user's private posts.
