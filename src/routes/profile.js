@@ -251,7 +251,17 @@ router.post('/maintenance/cleanup-profile',asyncRoute(async(req,res)=>{
  const user=ownedUser(req),kinds=['savedReels','likedReels','repostedReels'];let removed=0,brokenPostsRemoved=0;
  // Hide only clearly malformed media posts owned by this account (video/photo with no media URL).
  const ownerPhone=phone(req),ownerFields=['userPhone','ownerPhone','userId'];const ownSnaps=await Promise.all(ownerFields.map(field=>db().collection('reels').where(field,'==',ownerPhone).limit(500).get().catch(()=>({docs:[]}))));const ownMap=new Map();ownSnaps.forEach(s=>s.docs.forEach(d=>ownMap.set(d.id,d)));
- for(const doc of ownMap.values()){const data=doc.data()||{},kind=String(data.type||data.contentType||'').toLowerCase();const media=String(data.videoUrl||data.imageUrl||data.photoUrl||data.mediaUrl||data.secure_url||data.media||data.url||data.video||data.image||'').trim();const isMediaPost=['video','photo','image'].includes(kind)||String(data.mimeType||'').startsWith('video/')||String(data.mimeType||'').startsWith('image/');if(isMediaPost&&!media&&!data.deleted){await doc.ref.set({deleted:true,hidden:true,deletedAt:ts(),cleanupReason:'missing_media_reference',updatedAt:ts()},{merge:true});brokenPostsRemoved++;}}
+ for(const doc of ownMap.values()){
+  const data=doc.data()||{},kind=String(data.type||data.contentType||data.mediaKind||'').toLowerCase();
+  const media=String(data.videoUrl||data.imageUrl||data.photoUrl||data.mediaUrl||data.secure_url||data.media||data.url||data.video||data.image||'').trim();
+  const isMediaPost=['video','photo','image','image/jpeg','image/png','image/webp'].includes(kind)||String(data.mimeType||'').startsWith('video/')||String(data.mimeType||'').startsWith('image/')||String(data.contentType||'').startsWith('image/')||String(data.contentType||'').startsWith('video/');
+  let reason='';
+  if(isMediaPost&&!media)reason='missing_media_reference';
+  // Only treat definitive Cloudinary 404/410 responses as broken; network errors/timeouts
+  // are transient and must never delete a working post.
+  if(isMediaPost&&media&&!reason){try{const u=new URL(media);if(u.protocol!=='https:'||u.hostname!=='res.cloudinary.com')reason='invalid_media_url';else{const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),6500);try{const r=await fetch(media,{method:'HEAD',signal:controller.signal,redirect:'follow'});if(r.status===404||r.status===410)reason='missing_cloudinary_asset';}finally{clearTimeout(timer);}}}catch(_){/* preserve post on transient network failure */}}
+  if(isMediaPost&&reason&&!data.deleted){await doc.ref.set({deleted:true,hidden:true,deletedAt:ts(),cleanupReason:reason,updatedAt:ts()},{merge:true});brokenPostsRemoved++;}
+ }
  for(const kind of kinds){const ref=user.collection(kind);const snap=await ref.limit(500).get();const stale=[];
   for(const edge of snap.docs){const id=String(edge.data()?.reelId||edge.id||'').trim();if(!id){stale.push(edge.ref);continue;}const reel=await db().collection('reels').doc(id).get();if(!reel.exists||reel.data()?.deleted===true||reel.data()?.hidden===true)stale.push(edge.ref);}
   for(let i=0;i<stale.length;i+=400){const batch=db().batch();stale.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();removed+=stale.slice(i,i+400).length;}

@@ -61,6 +61,36 @@ function cloudinaryDestroy(publicId,resourceType){return new Promise((resolve,re
   const req=https.request({hostname:'api.cloudinary.com',path,method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded','Content-Length':Buffer.byteLength(body)}},res=>{let text='';res.setEncoding('utf8');res.on('data',c=>text+=c);res.on('end',()=>{let json={};try{json=JSON.parse(text);}catch{}if(res.statusCode===200&&['ok','not found'].includes(json.result))resolve(json);else reject(httpError(502,`Cloudinary deletion failed: ${json.error?.message||text||res.statusCode}`));});});req.on('error',reject);req.write(body);req.end();
 });}
 
+
+// Authenticated Cloudinary signature. Secrets remain exclusively in Render environment.
+router.post('/upload-signature',asyncRoute(async(req,res)=>{
+ const cloud=String(process.env.CLOUDINARY_CLOUD_NAME||'lryyirgk').trim();
+ const apiKey=String(process.env.CLOUDINARY_API_KEY||'').trim();
+ const secret=String(process.env.CLOUDINARY_API_SECRET||'').trim();
+ if(!apiKey||!secret)throw httpError(503,'Media upload is temporarily unavailable.');
+ const kind=String(req.body?.kind||'media').toLowerCase();
+ if(!['media','chat','group','business','comment'].includes(kind))throw httpError(400,'Invalid upload type.');
+ const timestamp=Math.floor(Date.now()/1000),folder='ntech_posts/'+kind;
+ const params=`folder=${folder}&timestamp=${timestamp}`;
+ const signature=crypto.createHash('sha1').update(params+secret).digest('hex');
+ res.set('Cache-Control','no-store').json({cloudName:cloud,apiKey,timestamp,folder,signature,resourceType:'auto'});
+}));
+
+// Save/unsave is a single authenticated toggle, mirrored to the user's savedReels list.
+router.post('/:reelId/save',asyncRoute(async(req,res)=>{
+ const id=String(req.params.reelId||'').trim();if(!id||id.length>150)throw httpError(400,'Post not found.');
+ const reelRef=db().collection('reels').doc(id),userRef=db().collection('users').doc(req.user.phone),edgeRef=reelRef.collection('saves').doc(req.user.phone),mineRef=userRef.collection('savedReels').doc(id);
+ let active=false,savesCount=0;
+ await db().runTransaction(async tx=>{
+  const [post,edge,mine]=await Promise.all([tx.get(reelRef),tx.get(edgeRef),tx.get(mineRef)]);
+  if(!post.exists||post.data()?.deleted===true||post.data()?.hidden===true)throw httpError(404,'This post is no longer available.');
+  if(edge.exists||mine.exists){if(edge.exists)tx.delete(edgeRef);if(mine.exists)tx.delete(mineRef);active=false;}
+  else{tx.set(edgeRef,{userPhone:req.user.phone,reelId:id,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(mineRef,{reelId:id,savedAt:admin.firestore.FieldValue.serverTimestamp()});active=true;}
+  const old=Math.max(0,Number(post.data()?.savesCount||0));savesCount=Math.max(0,old+(active?1:-1));tx.set(reelRef,{savesCount,updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
+ });
+ res.set('Cache-Control','no-store').json({ok:true,active,savesCount});
+}));
+
 // Authenticated, privacy-filtered feed. The browser never performs an unrestricted
 // collection read against mixed-publicity Reels, which Firestore rules correctly deny.
 router.get('/feed-v2',asyncRoute(async(req,res)=>{
