@@ -13,20 +13,24 @@ async function hasEdge(owner,collection,person){
  return false;
 }
 function reelOwnerMatches(item,viewerPhone,viewerUid){
- const phone=normPhone(viewerPhone);
- // Prefer explicit phone identity. A shared Firebase UID must never make two
- // different phone/PIN accounts owners of one another's Reels.
- const explicitPhones=[item.authorPhone,item.ownerPhone,item.userPhone,item.phone,item.creatorPhone,item.phoneNumber]
+ const canonical=v=>{
+  let digits=String(v??'').replace(/\D/g,'');
+  if(digits.startsWith('00'))digits=digits.slice(2);
+  if(digits.length===10&&digits.startsWith('0'))digits='27'+digits.slice(1);
+  if(digits.length===9)digits='27'+digits;
+  return digits;
+ };
+ const viewer=canonical(viewerPhone);
+ const explicitPhones=[item.authorPhone,item.ownerPhone,item.userPhone,item.phone,item.creatorPhone,item.phoneNumber,item.createdByPhone]
   .filter(v=>v!==undefined&&v!==null&&String(v).trim());
  const legacyIds=[item.authorId,item.ownerId,item.userId,item.creatorId,item.createdBy]
   .filter(v=>v!==undefined&&v!==null&&String(v).trim());
- const phoneDigits=v=>String(v??'').replace(/\D/g,'');
- const phoneLike=v=>{const digits=phoneDigits(v);return digits.length>=9&&digits.length<=15;};
- const samePhone=v=>{const candidate=normPhone(v),raw=phoneDigits(v);if(candidate&&candidate===phone)return true;const viewerDigits=phoneDigits(phone);return (raw.length===9&&viewerDigits.startsWith('27')&&viewerDigits.slice(-9)===raw)||(viewerDigits.length===9&&candidate.startsWith('27')&&candidate.slice(-9)===viewerDigits);};
+ const phoneLike=v=>{const n=String(v??'').replace(/\D/g,'');return n.length>=9&&n.length<=15;};
  const phoneCandidates=[...explicitPhones,...legacyIds.filter(phoneLike)];
- if(phoneCandidates.length) return !!phone&&phoneCandidates.some(samePhone);
- // UID fallback is allowed only for legacy records with no phone identity at all.
- return !!viewerUid&&[item.uid,item.authorId,item.ownerId,item.userId].some(v=>String(v||'')===String(viewerUid));
+ if(viewer&&phoneCandidates.some(v=>canonical(v)===viewer))return true;
+ if(phoneCandidates.length)return false;
+ const uidCandidates=[item.firebaseUid,item.authUid,item.authorUid,item.ownerUid,item.uid,item.authorId,item.ownerId,item.userId,item.creatorId,item.createdBy];
+ return !!viewerUid&&uidCandidates.some(v=>String(v||'')===String(viewerUid));
 }
 async function canViewerRead(viewer,item,viewerUid=''){
  const ownerValue=item.userId||item.userPhone||item.authorId||item.ownerPhone||'';
@@ -141,7 +145,7 @@ router.delete('/:reelId',asyncRoute(async(req,res)=>{
  async function deleteQueryPages(query){
   while(true){const page=await query.limit(400).get();if(page.empty)break;const batch=db().batch();page.docs.forEach(doc=>batch.delete(doc.ref));await batch.commit();if(page.size<400)break;query=query.startAfter(page.docs[page.docs.length-1]);}
  }
- for(const collection of ['reelInteractions','likedReels','savedReels','reelAnalytics','postAnalytics','reelViews','postViews']){
+ for(const collection of ['reelInteractions','likedReels','savedReels','repostedReels','reelAnalytics','postAnalytics','reelViews','postViews']){
   try{await deleteQueryPages(db().collectionGroup(collection).where('reelId','==',reelId));}catch(err){try{await deleteQueryPages(db().collectionGroup(collection).where('postId','==',reelId));}catch(inner){console.warn('[reel-delete] Could not clean collectionGroup',collection,inner.message);}}
  }
  for(const collection of ['notifications','userNotifications']){

@@ -7,7 +7,7 @@ const db=()=>getDb();
 const phone=req=>req.user.phone;
 const ts=()=>admin.firestore.FieldValue.serverTimestamp();
 const clean=(v,n=300)=>String(v??'').trim().slice(0,n);
-async function visibleTo(viewer,reel,viewerUid=''){const candidates=[reel.ownerId,reel.userId,reel.authorId,reel.userPhone,reel.ownerPhone,reel.authorPhone,reel.creatorPhone,reel.phoneNumber,reel.phone,reel.uid].filter(Boolean).map(String);if(candidates.some(v=>v===String(viewerUid||'')||(normPhone(v)&&normPhone(v)===viewer)))return true;if(['only_me','only-me','private'].includes(String(reel.visibility||'').toLowerCase()))return false;const owner=normPhone(reel.userId||reel.userPhone||reel.authorId||reel.ownerPhone);if(!owner)return false;const p=String(reel.privacy||'public').toLowerCase();if(p==='public')return true;if(['private','only_me','only-me'].includes(p))return false;if(['followers','followers_only'].includes(p))return (await db().collection('users').doc(owner).collection('followers').doc(viewer).get()).exists;if(['friends','friends_only'].includes(p)){const [a,b]=await Promise.all([db().collection('users').doc(viewer).collection('contacts').doc(owner).get(),db().collection('users').doc(owner).collection('contacts').doc(viewer).get()]);return a.exists&&b.exists;}return false;}
+async function visibleTo(viewer,reel,viewerUid=''){const candidates=[reel.ownerId,reel.userId,reel.authorId,reel.userPhone,reel.ownerPhone,reel.authorPhone,reel.creatorPhone,reel.phoneNumber,reel.phone,reel.uid,reel.creatorId,reel.createdBy,reel.firebaseUid,reel.authUid,reel.authorUid,reel.ownerUid].filter(Boolean).map(String);const normalize=v=>{let n=String(v||'').replace(/\D/g,'');if(n.startsWith('00'))n=n.slice(2);if(n.length===10&&n.startsWith('0'))n='27'+n.slice(1);if(n.length===9)n='27'+n;return n;};if(candidates.some(v=>v===String(viewerUid||'')||(normalize(v)&&normalize(v)===normalize(viewer))))return true;if(['only_me','only-me','private'].includes(String(reel.visibility||'').toLowerCase()))return false;const owner=normPhone(reel.userId||reel.userPhone||reel.authorId||reel.ownerPhone);if(!owner)return false;const p=String(reel.privacy||'public').toLowerCase();if(p==='public')return true;if(['private','only_me','only-me'].includes(p))return false;if(['followers','followers_only'].includes(p))return (await db().collection('users').doc(owner).collection('followers').doc(viewer).get()).exists;if(['friends','friends_only'].includes(p)){const [a,b]=await Promise.all([db().collection('users').doc(viewer).collection('contacts').doc(owner).get(),db().collection('users').doc(owner).collection('contacts').doc(viewer).get()]);return a.exists&&b.exists;}return false;}
 function ownedUser(req){return db().collection('users').doc(phone(req));}
 
 // Update the signed-in user's public profile fields. Text is stored as Unicode,
@@ -29,7 +29,28 @@ router.put('/drafts/:id',asyncRoute(async(req,res)=>{const ref=ownedUser(req).co
 router.delete('/drafts/:id',asyncRoute(async(req,res)=>{const ref=ownedUser(req).collection('drafts').doc(clean(req.params.id,150));const s=await ref.get();if(!s.exists)throw httpError(404,'Draft not found.');await ref.delete();res.json({ok:true});}));
 router.post('/drafts/:id/publish',asyncRoute(async(req,res)=>{const ref=ownedUser(req).collection('drafts').doc(clean(req.params.id,150));const s=await ref.get();if(!s.exists)throw httpError(404,'Draft not found.');const d=s.data();if(d.publishedReelId)return res.json({ok:true,reelId:d.publishedReelId,alreadyPublished:true});const type=['video','photo','text','reel','prompt','story'].includes(d.type)?d.type:'reel';const media=clean(d.media||d.secure_url||d.videoUrl||d.imageUrl,2000);const user=await ownedUser(req).get();const reel={...d,type,text:clean(d.text||d.title||d.caption,2200),title:clean(d.title||d.text||d.caption,2200),media,userId:phone(req),userPhone:phone(req),user:String(user.data()?.name||phone(req)),createdAt:ts(),likesCount:0,commentsCount:0,savesCount:0,sharesCount:0,repostsCount:0};for(const k of ['ownerPhone','status','updatedAt','draftId','publishedReelId','id'])delete reel[k];const r=db().collection('reels').doc();await db().runTransaction(async tx=>{const fresh=await tx.get(ref);if(!fresh.exists)throw httpError(404,'Draft not found.');if(fresh.data().publishedReelId)return;tx.create(r,reel);tx.set(ref,{status:'published',publishedReelId:r.id,publishedAt:ts(),updatedAt:ts()},{merge:true});});const latest=await ref.get();res.status(201).json({ok:true,reelId:latest.data().publishedReelId});}));
 // Collections and nested item references.
-router.get('/collections',asyncRoute(async(req,res)=>{const ref=ownedUser(req).collection('collections');let s;try{s=await ref.orderBy('createdAt','desc').limit(200).get();}catch(_){s=await ref.limit(200).get();}const items=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>time(b.createdAt)-time(a.createdAt));res.set('Cache-Control','no-store');res.json({items});}));
+router.get('/collections',asyncRoute(async(req,res)=>{
+ const ref=ownedUser(req).collection('collections');let s;
+ try{s=await ref.orderBy('createdAt','desc').limit(200).get();}catch(_){s=await ref.limit(200).get();}
+ const items=[];
+ for(const doc of s.docs){
+  const colRef=ref.doc(doc.id),child=colRef.collection('items');let children;
+  try{children=await child.orderBy('createdAt','desc').limit(300).get();}catch(_){children=await child.limit(300).get();}
+  let liveCount=0,coverUrl='';const stale=[];
+  for(const edge of children.docs){
+   const reelId=String(edge.data()?.reelId||edge.id),postSnap=await db().collection('reels').doc(reelId).get();
+   if(!postSnap.exists){stale.push(edge.ref);continue;}
+   const post=postSnap.data()||{},privacy=String(post.privacy||post.visibility||'public').toLowerCase().replace(/[ -]/g,'_');
+   if(post.deleted||post.hidden===true||['private','only_me','only-me'].includes(privacy)||!await visibleTo(phone(req),post,req.user.uid)){stale.push(edge.ref);continue;}
+   liveCount++;if(!coverUrl)coverUrl=String(post.thumbnailUrl||post.thumbnail||post.coverUrl||post.coverImage||post.imageUrl||post.media||post.mediaUrl||post.videoUrl||'');
+  }
+  if(stale.length){for(let i=0;i<stale.length;i+=400){const batch=db().batch();stale.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();}}
+  if(Number(doc.data()?.itemCount||0)!==liveCount||doc.data()?.coverUrl!==coverUrl)await colRef.set({itemCount:liveCount,coverUrl,updatedAt:ts()},{merge:true});
+  items.push({id:doc.id,...doc.data(),itemCount:liveCount,coverUrl});
+ }
+ items.sort((a,b)=>time(b.createdAt)-time(a.createdAt));
+ res.set('Cache-Control','no-store');res.json({items});
+}));
 router.post('/collections',asyncRoute(async(req,res)=>{const name=clean(req.body.name||req.body.title,80);if(!name)throw httpError(400,'Collection name is required.');const r=await ownedUser(req).collection('collections').add({name,ownerPhone:phone(req),createdAt:ts(),updatedAt:ts(),itemCount:0});res.status(201).json({id:r.id,name,itemCount:0});}));
 router.put('/collections/:id',asyncRoute(async(req,res)=>{const ref=ownedUser(req).collection('collections').doc(clean(req.params.id,150)),name=clean(req.body.name||req.body.title,80);if(!name)throw httpError(400,'Collection name is required.');const snap=await ref.get();if(!snap.exists)throw httpError(404,'Collection not found.');await ref.set({name,updatedAt:ts()},{merge:true});res.set('Cache-Control','no-store');res.json({ok:true,id:ref.id,name});}));
 router.get('/collections/:id/items',asyncRoute(async(req,res)=>{const col=ownedUser(req).collection('collections').doc(clean(req.params.id,150));const c=await col.get();if(!c.exists)throw httpError(404,'Collection not found.');let s;try{s=await col.collection('items').orderBy('createdAt','desc').limit(300).get();}catch(_){s=await col.collection('items').limit(300).get();}const items=[];for(const d of s.docs){const reelId=d.data().reelId||d.id,r=await db().collection('reels').doc(reelId).get();if(r.exists){const post=r.data()||{},privacy=String(post.privacy||post.visibility||'public').toLowerCase().replace(/[ -]/g,'_');if(!post.deleted&&post.hidden!==true&&!['private','only_me','only-me'].includes(privacy)&&await visibleTo(phone(req),post,req.user.uid))items.push({id:r.id,...post});}}res.set('Cache-Control','no-store');res.json({items});}));
@@ -68,22 +89,39 @@ router.get('/subscriptions',asyncRoute(async(req,res)=>{
   res.set('Cache-Control','no-store');res.json({items});
 }));
 function time(v){if(!v)return 0;if(typeof v.toMillis==='function')return v.toMillis();const n=Date.parse(v);return Number.isFinite(n)?n:0;}
-router.get('/interactions/:kind',asyncRoute(async(req,res)=>{const kind=String(req.params.kind);if(!['likedReels','savedReels','repostedReels'].includes(kind))throw httpError(400,'Invalid interaction list.');const s=await ownedUser(req).collection(kind).orderBy(kind==='repostedReels'?'repostedAt':kind==='likedReels'?'likedAt':'savedAt','desc').limit(300).get().catch(()=>ownedUser(req).collection(kind).limit(300).get());const out=[];for(const d of s.docs){const id=d.data().reelId||d.id,r=await db().collection('reels').doc(id).get();if(!r.exists)continue;const post=r.data()||{},privacy=String(post.privacy||post.visibility||'public').toLowerCase().replace(/[ -]/g,'_');if(post.deleted||post.hidden===true||['private','only_me','only-me'].includes(privacy))continue;out.push({id:r.id,...post});}res.set('Cache-Control','no-store');res.json({items:out});}));
+router.get('/interactions/:kind',asyncRoute(async(req,res)=>{
+ const kind=String(req.params.kind);if(!['likedReels','savedReels','repostedReels'].includes(kind))throw httpError(400,'Invalid interaction list.');
+ const ref=ownedUser(req).collection(kind),order=kind==='repostedReels'?'repostedAt':kind==='likedReels'?'likedAt':'savedAt';let s;
+ try{s=await ref.orderBy(order,'desc').limit(300).get();}catch(_){s=await ref.limit(300).get();}
+ const out=[],stale=[];
+ for(const edge of s.docs){
+  const id=String(edge.data()?.reelId||edge.id),r=await db().collection('reels').doc(id).get();
+  if(!r.exists){stale.push(edge.ref);continue;}
+  const post=r.data()||{},privacy=String(post.privacy||post.visibility||'public').toLowerCase().replace(/[ -]/g,'_');
+  if(post.deleted||post.hidden===true||['private','only_me','only-me'].includes(privacy)||!await visibleTo(phone(req),post,req.user.uid)){stale.push(edge.ref);continue;}
+  out.push({id:r.id,...post,...(kind==='repostedReels'?{_repostedByMe:true,repostedByMe:true}:{}),...(kind==='likedReels'?{_liked:true}:{}),...(kind==='savedReels'?{_saved:true}:{})});
+ }
+ if(stale.length){const batch=db().batch();stale.forEach(r=>batch.delete(r));await batch.commit();}
+ res.set('Cache-Control','no-store');res.json({items:out});
+}));
 // Owner-scoped profile content. These routes deliberately query the canonical
 // owner identity and never expose another user's private posts.
-async function ownedReelsFor(phoneValue){
- const canonical=normPhone(phoneValue),national=canonical.startsWith('27')?'0'+canonical.slice(2):canonical;
- const fields=['userId','userPhone','ownerPhone','authorId','ownerId','uid','authorPhone','creatorPhone','phone','phoneNumber'];
- const values=[canonical,national];
- const jobs=[];for(const field of fields)for(const value of values)jobs.push(db().collection('reels').where(field,'==',value).limit(500).get().catch(()=>({docs:[]})));
- const snaps=await Promise.all(jobs),map=new Map();for(const snap of snaps)for(const doc of snap.docs){const x=doc.data()||{};if(!x.deleted)map.set(doc.id,{id:doc.id,...x});}
+async function ownedReelsFor(phoneValue,uidValue=''){
+ const canonical=normPhone(phoneValue),national=canonical.startsWith('27')?'0'+canonical.slice(2):canonical,local9=canonical.startsWith('27')?canonical.slice(2):canonical.replace(/^0/,'');
+ const phoneFields=['userId','userPhone','ownerPhone','authorId','ownerId','authorPhone','creatorPhone','phone','phoneNumber','creatorId','createdBy'];
+ const uidFields=['uid','firebaseUid','authUid','authorUid','ownerUid'];
+ const jobs=[];
+ for(const field of phoneFields)for(const value of [canonical,national,local9,'+'+canonical].filter(Boolean))jobs.push(db().collection('reels').where(field,'==',value).limit(500).get().catch(()=>({docs:[]})));
+ if(uidValue)for(const field of uidFields.concat(['authorId','ownerId','userId','creatorId','createdBy']))jobs.push(db().collection('reels').where(field,'==',String(uidValue)).limit(500).get().catch(()=>({docs:[]})));
+ const snaps=await Promise.all(jobs),map=new Map();
+ for(const snap of snaps)for(const doc of snap.docs){const x=doc.data()||{};if(!x.deleted&&x.hidden!==true)map.set(doc.id,{id:doc.id,...x});}
  return [...map.values()].sort((a,b)=>time(b.createdAt||b.timestamp)-time(a.createdAt||a.timestamp));
 }
-router.get('/posts',asyncRoute(async(req,res)=>{const rows=await ownedReelsFor(phone(req));res.set('Cache-Control','no-store');res.json({items:rows.filter(x=>!['private','only_me','only-me'].includes(String(x.privacy||x.visibility||'public').toLowerCase().replace(/[ -]/g,'_')))});}));
-router.get('/private',asyncRoute(async(req,res)=>{const rows=await ownedReelsFor(phone(req));res.set('Cache-Control','no-store');res.json({items:rows.filter(x=>['private','only_me','only-me'].includes(String(x.privacy||x.visibility||'public').toLowerCase().replace(/[ -]/g,'_')))});}));
+router.get('/posts',asyncRoute(async(req,res)=>{const rows=await ownedReelsFor(phone(req),req.user.uid);res.set('Cache-Control','no-store');res.json({items:rows.filter(x=>!['private','only_me','only-me'].includes(String(x.privacy||x.visibility||'public').toLowerCase().replace(/[ -]/g,'_')))});}));
+router.get('/private',asyncRoute(async(req,res)=>{const rows=await ownedReelsFor(phone(req),req.user.uid);res.set('Cache-Control','no-store');res.json({items:rows.filter(x=>['private','only_me','only-me'].includes(String(x.privacy||x.visibility||'public').toLowerCase().replace(/[ -]/g,'_')))});}));
 
 // Reposts are atomically mirrored to both the Reel edge and the user's Profile list.
-router.get('/reposts',asyncRoute(async(req,res)=>{const ref=ownedUser(req).collection('repostedReels');let s;try{s=await ref.orderBy('repostedAt','desc').limit(200).get();}catch(_){s=await ref.limit(200).get();}const out=[];for(const d of s.docs){const id=d.data().reelId||d.id,r=await db().collection('reels').doc(id).get();if(r.exists){const post=r.data()||{},privacy=String(post.privacy||post.visibility||'public').toLowerCase().replace(/[ -]/g,'_');if(!post.deleted&&post.hidden!==true&&!['private','only_me','only-me'].includes(privacy)&&await visibleTo(phone(req),post,req.user.uid))out.push({id:r.id,...post});}}out.sort((a,b)=>time(b.repostedAt||b.createdAt)-time(a.repostedAt||a.createdAt));res.set('Cache-Control','no-store');res.json({items:out});}));
+router.get('/reposts',asyncRoute(async(req,res)=>{const ref=ownedUser(req).collection('repostedReels');let s;try{s=await ref.orderBy('repostedAt','desc').limit(200).get();}catch(_){s=await ref.limit(200).get();}const out=[],stale=[];for(const d of s.docs){const id=d.data().reelId||d.id,r=await db().collection('reels').doc(id).get();if(!r.exists){stale.push(d.ref);continue;}const post=r.data()||{},privacy=String(post.privacy||post.visibility||'public').toLowerCase().replace(/[ -]/g,'_');if(post.deleted||post.hidden===true||['private','only_me','only-me'].includes(privacy)||!await visibleTo(phone(req),post,req.user.uid)){stale.push(d.ref);continue;}out.push({id:r.id,...post,_repostedByMe:true,repostedByMe:true});}if(stale.length){const batch=db().batch();stale.forEach(r=>batch.delete(r));await batch.commit();}out.sort((a,b)=>time(b.repostedAt||b.createdAt)-time(a.repostedAt||a.createdAt));res.set('Cache-Control','no-store').json({items:out});}));
 router.post('/reposts/:reelId',asyncRoute(async(req,res)=>{const id=clean(req.params.reelId,150),r=db().collection('reels').doc(id),u=ownedUser(req),edge=r.collection('reposts').doc(phone(req)),mine=u.collection('repostedReels').doc(id);const initial=await r.get();if(!initial.exists)throw httpError(404,'Reel not found.');if(!await visibleTo(phone(req),initial.data(),req.user.uid))throw httpError(403,'You cannot repost this Reel.');let active=false;await db().runTransaction(async tx=>{const [rs,es]=await Promise.all([tx.get(r),tx.get(edge)]);if(!rs.exists)throw httpError(404,'Reel not found.');if(es.exists){tx.delete(edge);tx.delete(mine);tx.set(r,{repostsCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}else{tx.create(edge,{userPhone:phone(req),createdAt:ts()});tx.set(mine,{reelId:id,repostedAt:ts()});tx.set(r,{repostsCount:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;}});res.json({active});}));
 router.delete('/reposts/:reelId',asyncRoute(async(req,res)=>{const id=clean(req.params.reelId,150),r=db().collection('reels').doc(id),edge=r.collection('reposts').doc(phone(req)),mine=ownedUser(req).collection('repostedReels').doc(id);await db().runTransaction(async tx=>{const [rs,es]=await Promise.all([tx.get(r),tx.get(edge)]);if(es.exists){tx.delete(edge);tx.delete(mine);if(rs.exists)tx.set(r,{repostsCount:admin.firestore.FieldValue.increment(-1)},{merge:true});}else tx.delete(mine);});res.json({ok:true,active:false});}));
 
@@ -166,7 +204,7 @@ router.get('/users/:id/reposts',asyncRoute(async(req,res)=>{
  const target=normPhone(req.params.id);if(!target)throw httpError(400,'Invalid NT profile.');const user=await db().collection('users').doc(target).get();if(!user.exists)throw httpError(404,'NT profile not found.');
  const privacy=String(user.data()?.repostsVisibility||'Everyone').toLowerCase();if(target!==phone(req)&&!['everyone','public'].includes(privacy))return res.json({items:[]});
  const ref=db().collection('users').doc(target).collection('repostedReels');let snap;try{snap=await ref.orderBy('repostedAt','desc').limit(200).get();}catch(_){snap=await ref.limit(200).get();}const items=[];
- for(const edge of snap.docs){const id=edge.data().reelId||edge.id,r=await db().collection('reels').doc(id).get();if(r.exists&&!r.data()?.deleted&&await visibleTo(phone(req),r.data(),req.user.uid))items.push({id:r.id,...r.data()});}
+ for(const edge of snap.docs){const id=edge.data().reelId||edge.id,r=await db().collection('reels').doc(id).get();if(!r.exists)continue;const post=r.data()||{},postPrivacy=String(post.privacy||post.visibility||'public').toLowerCase().replace(/[ -]/g,'_');if(post.deleted||post.hidden===true||['private','only_me','only-me'].includes(postPrivacy)||!await visibleTo(phone(req),post,req.user.uid))continue;const authorName=String(post.authorName||post.creatorName||post.user||post.name||'NT User'),authorHandle=String(post.authorHandle||post.username||post.handle||'').replace(/^@/,'');items.push({id:r.id,...post,authorName,authorHandle,_repostedByMe:true,repostedByMe:true});}
  res.set('Cache-Control','no-store');res.json({items});
 }));
 router.get('/users/:id/interactions/:kind',asyncRoute(async(req,res)=>{
