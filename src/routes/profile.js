@@ -244,4 +244,27 @@ router.put('/username',asyncRoute(async(req,res)=>{
  res.set('Cache-Control','no-store');res.json({ok:true,username});
 }));
 
+
+// v15.3: profile-open maintenance. Runs automatically when the signed-in user opens
+// their profile; removes interaction edges whose Reel no longer exists or is deleted.
+router.post('/maintenance/cleanup-profile',asyncRoute(async(req,res)=>{
+ const user=ownedUser(req),kinds=['savedReels','likedReels','repostedReels'];let removed=0,brokenPostsRemoved=0;
+ // Hide only clearly malformed media posts owned by this account (video/photo with no media URL).
+ const ownerPhone=phone(req),ownerFields=['userPhone','ownerPhone','userId'];const ownSnaps=await Promise.all(ownerFields.map(field=>db().collection('reels').where(field,'==',ownerPhone).limit(500).get().catch(()=>({docs:[]}))));const ownMap=new Map();ownSnaps.forEach(s=>s.docs.forEach(d=>ownMap.set(d.id,d)));
+ for(const doc of ownMap.values()){const data=doc.data()||{},kind=String(data.type||data.contentType||'').toLowerCase();const media=String(data.videoUrl||data.imageUrl||data.photoUrl||data.mediaUrl||data.secure_url||data.media||data.url||data.video||data.image||'').trim();const isMediaPost=['video','photo','image'].includes(kind)||String(data.mimeType||'').startsWith('video/')||String(data.mimeType||'').startsWith('image/');if(isMediaPost&&!media&&!data.deleted){await doc.ref.set({deleted:true,hidden:true,deletedAt:ts(),cleanupReason:'missing_media_reference',updatedAt:ts()},{merge:true});brokenPostsRemoved++;}}
+ for(const kind of kinds){const ref=user.collection(kind);const snap=await ref.limit(500).get();const stale=[];
+  for(const edge of snap.docs){const id=String(edge.data()?.reelId||edge.id||'').trim();if(!id){stale.push(edge.ref);continue;}const reel=await db().collection('reels').doc(id).get();if(!reel.exists||reel.data()?.deleted===true||reel.data()?.hidden===true)stale.push(edge.ref);}
+  for(let i=0;i<stale.length;i+=400){const batch=db().batch();stale.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();removed+=stale.slice(i,i+400).length;}
+ }
+ // Collections are deliberately not merged with Favourites Posts; only remove
+ // collection item references that point to genuinely missing/deleted Reels.
+ const collections=await user.collection('collections').limit(200).get();let collectionItemsRemoved=0;
+ for(const col of collections.docs){const items=await col.ref.collection('items').limit(500).get(),stale=[];
+  for(const item of items.docs){const id=String(item.data()?.reelId||item.id||'').trim();if(!id){stale.push(item.ref);continue;}const reel=await db().collection('reels').doc(id).get();if(!reel.exists||reel.data()?.deleted===true)stale.push(item.ref);}
+  for(let i=0;i<stale.length;i+=400){const batch=db().batch();stale.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();collectionItemsRemoved+=stale.slice(i,i+400).length;}
+  if(stale.length)await col.ref.set({itemCount:Math.max(0,items.size-stale.length),updatedAt:ts()},{merge:true});
+ }
+ res.set('Cache-Control','no-store').json({ok:true,removed,brokenPostsRemoved,collectionItemsRemoved});
+}));
+
 module.exports=router;
