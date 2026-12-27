@@ -1,6 +1,6 @@
 {
   "name": "nt-technologies-production-api",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "private": true,
   "description": "NT Technologies API for Firebase Auth, Firestore, PayFast, Cloudinary and LiveKit",
   "main": "server.js",

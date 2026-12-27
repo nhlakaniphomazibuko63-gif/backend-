@@ -82,8 +82,11 @@ router.delete('/:reelId',asyncRoute(async(req,res)=>{
  // Remove mirrored references so the deleted post cannot reappear in saved, liked or reposted lists.
  const users=await db().collection('users').get();
  for(let i=0;i<users.docs.length;i+=150){const batch=db().batch();for(const userDoc of users.docs.slice(i,i+150)){for(const col of ['savedReels','likedReels','repostedReels'])batch.delete(userDoc.ref.collection(col).doc(req.params.reelId));}await batch.commit();}
- const collectionItems=await db().collectionGroup('items').where('reelId','==',req.params.reelId).get().catch(()=>({docs:[]}));
- for(let i=0;i<collectionItems.docs.length;i+=400){const batch=db().batch();collectionItems.docs.slice(i,i+400).forEach(d=>batch.delete(d.ref));await batch.commit();}
+ const collectionItems=await db().collectionGroup('items').get().catch(()=>({docs:[]}));
+ const matchingItems=collectionItems.docs.filter(d=>String(d.data()?.reelId||d.id)===String(req.params.reelId));
+ for(let i=0;i<matchingItems.length;i+=400){const batch=db().batch();matchingItems.slice(i,i+400).forEach(d=>batch.delete(d.ref));await batch.commit();}
+ // Recalculate affected collection counts after deleting their matching item references.
+ const affectedCollections=new Map();for(const d of matchingItems){const parent=d.ref.parent.parent;if(parent)affectedCollections.set(parent.path,parent);}for(const colRef of affectedCollections.values()){const remaining=await colRef.collection('items').get();await colRef.set({itemCount:remaining.size,updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});}
  // Delete all Reel subcollections (likes, comments, shares, views, saves, reposts, gifts).
  await db().recursiveDelete(ref);
  if(removedLikes>0){const total=Math.max(0,Number(ownerSnap.data()?.likesCount||0)-removedLikes);await ownerRef.set({likesCount:total,updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});}

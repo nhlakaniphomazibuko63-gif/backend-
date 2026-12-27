@@ -84,3 +84,5 @@ backend/tests/business-billing-policy.test.js
 backend/tests/project-integrity.test.js
 index.html
 live-location.js
+
+HOTFIX 30: automatic authenticated Favourites/Collections orphan cleanup on Favourites Posts load; transparent navigation icon surfaces; see HOTFIX-30-FAVOURITES-CLEANUP.md.
