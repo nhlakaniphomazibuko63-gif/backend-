@@ -77,20 +77,6 @@ router.post('/upload-signature',asyncRoute(async(req,res)=>{
 }));
 
 // Save/unsave is a single authenticated toggle, mirrored to the user's savedReels list.
-router.post('/:reelId/save',asyncRoute(async(req,res)=>{
- const id=String(req.params.reelId||'').trim();if(!id||id.length>150)throw httpError(400,'Post not found.');
- const reelRef=db().collection('reels').doc(id),userRef=db().collection('users').doc(req.user.phone),edgeRef=reelRef.collection('saves').doc(req.user.phone),mineRef=userRef.collection('savedReels').doc(id);
- let active=false,savesCount=0;
- await db().runTransaction(async tx=>{
-  const [post,edge,mine]=await Promise.all([tx.get(reelRef),tx.get(edgeRef),tx.get(mineRef)]);
-  if(!post.exists||post.data()?.deleted===true||post.data()?.hidden===true)throw httpError(404,'This post is no longer available.');
-  if(edge.exists||mine.exists){if(edge.exists)tx.delete(edgeRef);if(mine.exists)tx.delete(mineRef);active=false;}
-  else{tx.set(edgeRef,{userPhone:req.user.phone,reelId:id,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(mineRef,{reelId:id,savedAt:admin.firestore.FieldValue.serverTimestamp()});active=true;}
-  const old=Math.max(0,Number(post.data()?.savesCount||0));savesCount=Math.max(0,old+(active?1:-1));tx.set(reelRef,{savesCount,updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
- });
- res.set('Cache-Control','no-store').json({ok:true,active,savesCount});
-}));
-
 // Authenticated, privacy-filtered feed. The browser never performs an unrestricted
 // collection read against mixed-publicity Reels, which Firestore rules correctly deny.
 router.get('/feed-v2',asyncRoute(async(req,res)=>{
@@ -201,6 +187,22 @@ router.delete('/:reelId',asyncRoute(async(req,res)=>{
   for(let i=0;i<refs.docs.length;i+=400){const batch=db().batch();refs.docs.slice(i,i+400).forEach(d=>batch.delete(d.ref));await batch.commit();}
   for(const {ref,count} of counts.values())await ref.set({itemCount:admin.firestore.FieldValue.increment(-count),updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
  }catch(err){console.warn('[reel-delete] Collection reference cleanup skipped:',err.message);}
+ // Also remove legacy collection-item documents whose document ID is the Reel ID
+ // but which predate the explicit reelId field.
+ try{
+  const userDocs=await db().collection('users').select().get();
+  for(const userDoc of userDocs.docs){
+   const cols=await userDoc.ref.collection('collections').get();
+   for(const col of cols.docs){
+    const itemsRef=col.ref.collection('items'),items=await itemsRef.get();
+    const matches=items.docs.filter(d=>d.id===reelId||String(d.data()?.reelId||'')===reelId);
+    if(matches.length){
+     for(let i=0;i<matches.length;i+=400){const batch=db().batch();matches.slice(i,i+400).forEach(d=>batch.delete(d.ref));await batch.commit();}
+     await col.ref.set({itemCount:Math.max(0,items.size-matches.length),updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});
+    }
+   }
+  }
+ }catch(err){console.warn('[reel-delete] Legacy collection cleanup skipped:',err.message);}
  if(typeof db().recursiveDelete==='function')await db().recursiveDelete(ref);
  else {
   // Fallback for older Admin SDKs: remove known nested engagement trees in pages.
