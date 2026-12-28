@@ -257,8 +257,8 @@ router.post('/maintenance/cleanup-profile',asyncRoute(async(req,res)=>{
  const docs=new Map();for(const d of owned)docs.set(String(d.id),{id:String(d.id),ref:db().collection('reels').doc(String(d.id)),data:d});
  for(const page of await Promise.all(jobs))for(const d of page.docs){const data=d.data()||{};docs.set(d.id,{id:d.id,ref:d.ref,data});}
  const mediaCandidates=data=>{
-  const values=[data.videoUrl,data.imageUrl,data.photoUrl,data.mediaUrl,data.secure_url,data.media,data.url,data.video,data.image,data.fileUrl,data.file?.secure_url,data.file?.url,data.media?.secure_url,data.media?.url];
-  for(const key of ['images','mediaUrls','photos','files'])if(Array.isArray(data[key]))for(const v of data[key])values.push(typeof v==='string'?v:(v?.secure_url||v?.url||v?.mediaUrl||''));
+  const values=[data.videoUrl,data.video_url,data.imageUrl,data.image_url,data.photoUrl,data.photo_url,data.mediaUrl,data.media_url,data.secure_url,data.media,data.url,data.video,data.image,data.fileUrl,data.fileURL,data.assetUrl,data.assetURL,data.downloadUrl,data.file?.secure_url,data.file?.url,data.media?.secure_url,data.media?.url,data.asset?.secure_url,data.asset?.url,data.upload?.secure_url,data.upload?.url];
+  for(const key of ['images','mediaUrls','media_urls','photos','files','assets','attachments'])if(Array.isArray(data[key]))for(const v of data[key])values.push(typeof v==='string'?v:(v?.secure_url||v?.url||v?.mediaUrl||v?.videoUrl||v?.imageUrl||v?.fileUrl||''));
   return [...new Set(values.map(v=>typeof v==='string'?v.trim():'').filter(Boolean))];
  };
  const ownerMatches=data=>{
@@ -295,7 +295,7 @@ router.post('/maintenance/cleanup-profile',asyncRoute(async(req,res)=>{
  // Collections remain independent from saves; remove only missing/deleted originals and recalculate each count.
  const collections=await user.collection('collections').limit(300).get();
  for(const col of collections.docs){const items=col.ref.collection('items');let cursor=null;while(true){let q=items.limit(350);if(cursor)q=q.startAfter(cursor);const page=await q.get();if(page.empty)break;cursor=page.docs[page.docs.length-1];const stale=[];for(const item of page.docs){const id=String(item.data()?.reelId||item.id||'');const post=id?await db().collection('reels').doc(id).get():null;if(!post?.exists||post.data()?.deleted===true||post.data()?.hidden===true)stale.push(item.ref);}for(let i=0;i<stale.length;i+=400){const batch=db().batch();stale.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();collectionItemsRemoved+=stale.slice(i,i+400).length;}if(page.size<350)break;}const remain=await items.get();await col.ref.set({itemCount:remain.size,updatedAt:ts()},{merge:true});}
- res.set('Cache-Control','no-store').json({ok:true,brokenPostsRemoved,removedInteractions,legacyOwnSavesRemoved,collectionItemsRemoved,checkedOwnedPosts:docs.size});
+ res.set('Cache-Control','no-store').json({ok:true,brokenPostsRemoved,removedInteractions,legacyOwnSavesRemoved,collectionItemsRemoved,checkedOwnedPosts:docs.size,completedAt:new Date().toISOString()});
 }));
 
 module.exports=router;

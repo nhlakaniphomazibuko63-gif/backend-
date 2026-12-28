@@ -134,14 +134,37 @@ router.get('/users/:id/received-likes',asyncRoute(async(req,res)=>{
 }));
 async function toggleSubcollection(req,res,kind,countField) {
   const reelId=String(req.params.reelId||''); if(!reelId) throw httpError(400,'Reel ID required.');
-  const reelRef=db().collection('reels').doc(reelId); const edge=reelRef.collection(kind).doc(req.user.phone); let active=false;
-  const initial = await reelRef.get(); if(!initial.exists) throw httpError(404,'Reel not found.');
+  const reelRef=db().collection('reels').doc(reelId); const edge=reelRef.collection(kind).doc(req.user.phone);
+  const userCollection=db().collection('users').doc(req.user.phone).collection(kind==='likes'?'likedReels':'savedReels');
+  const userEdge=userCollection.doc(reelId);
+  const initial=await reelRef.get(); if(!initial.exists) throw httpError(404,'Reel not found.');
   if(!await canSeeReel(req.user.phone,initial.data())) throw httpError(403,'You cannot interact with this Reel.');
-  await db().runTransaction(async tx=>{const [r,e]=await Promise.all([tx.get(reelRef),tx.get(edge)]);if(!r.exists)throw httpError(404,'Reel not found.');
-    const userEdge=db().collection('users').doc(req.user.phone).collection(kind==='likes'?'likedReels':'savedReels').doc(reelId);
-    if(e.exists){tx.delete(edge);tx.delete(userEdge);tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(-1)},{merge:true});}
-    else{tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(userEdge,{reelId, [kind==='likes'?'likedAt':'savedAt']:admin.firestore.FieldValue.serverTimestamp(),...(kind==='saves'?{source:'explicit_reel_save'}:{})},{merge:true});tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;}
-  });if(active&&kind==='likes'){const post=initial.data()||{},owner=normPhone(post.userId||post.userPhone||post.authorId||post.ownerPhone);await createNotification({recipientId:owner,actorId:req.user.phone,type:'like',reelId,reel:post,body:'liked your video'}).catch(e=>console.error('[notifications] like:',e.message));} res.json({active});
+  // Legacy user edges were sometimes stored under a generated document ID with reelId in data.
+  // Read those aliases too, otherwise pressing Unsave can accidentally create another save.
+  const aliases=await userCollection.where('reelId','==',reelId).get().catch(()=>({docs:[]}));
+  const aliasRefs=[...new Map([userEdge,...aliases.docs.map(d=>d.ref)].map(r=>[r.path,r])).values()];
+  const requested=String(req.body?.action||'').toLowerCase();
+  const forceRemove=['unsave','unlike','remove'].includes(requested);
+  const forceAdd=['save','like','add'].includes(requested);
+  let active=false,changed=false;
+  await db().runTransaction(async tx=>{
+    const [r,e,...userSnapshots]=await Promise.all([tx.get(reelRef),tx.get(edge),...aliasRefs.map(ref=>tx.get(ref))]);
+    if(!r.exists)throw httpError(404,'Reel not found.');
+    const hasUserEdge=userSnapshots.some(s=>s.exists),hasAny=e.exists||hasUserEdge;
+    const shouldAdd=forceAdd?true:forceRemove?false:!hasAny;
+    if(shouldAdd&&!hasAny){
+      tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});
+      tx.set(userEdge,{reelId,[kind==='likes'?'likedAt':'savedAt']:admin.firestore.FieldValue.serverTimestamp(),...(kind==='saves'?{source:'explicit_reel_save'}:{})},{merge:true});
+      tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;changed=true;
+    }else if(!shouldAdd&&hasAny){
+      if(e.exists)tx.delete(edge);
+      userSnapshots.forEach((snap,i)=>{if(snap.exists)tx.delete(aliasRefs[i]);});
+      const current=Math.max(0,Number(r.data()?.[countField]||0));
+      tx.set(reelRef,{[countField]:Math.max(0,current-1)},{merge:true});active=false;changed=true;
+    }else active=hasAny;
+  });
+  if(changed&&active&&kind==='likes'){const post=initial.data()||{},owner=normPhone(post.userId||post.userPhone||post.authorId||post.ownerPhone);await createNotification({recipientId:owner,actorId:req.user.phone,type:'like',reelId,reel:post,body:'liked your video'}).catch(e=>console.error('[notifications] like:',e.message));}
+  const fresh=await reelRef.get();res.json({active,likesCount:Number(fresh.data()?.likesCount||0),savesCount:Number(fresh.data()?.savesCount||0)});
 }
 router.post('/reels/:reelId/view',asyncRoute(async(req,res)=>{
  const reelId=String(req.params.reelId||''),viewer=req.user.phone,ref=db().collection('reels').doc(reelId),edge=ref.collection('views').doc(viewer),watchSeconds=Math.min(3600,Math.max(0,Number(req.body.watchSeconds)||0)),source=String(req.body.source||'feed').slice(0,30);
