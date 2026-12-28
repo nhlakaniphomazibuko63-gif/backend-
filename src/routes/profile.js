@@ -117,6 +117,7 @@ async function ownedReelsFor(phoneValue,uidValue=''){
  for(const snap of snaps)for(const doc of snap.docs){const x=doc.data()||{};if(!x.deleted&&x.hidden!==true)map.set(doc.id,{id:doc.id,...x});}
  return [...map.values()].sort((a,b)=>time(b.createdAt||b.timestamp)-time(a.createdAt||a.timestamp));
 }
+router.get('/reel/:id',asyncRoute(async(req,res)=>{const id=clean(req.params.id,150);if(!id)throw httpError(400,'Post not found.');const snap=await db().collection('reels').doc(id).get();if(!snap.exists)throw httpError(404,'Post not found.');const item={id:snap.id,...(snap.data()||{})};if(item.deleted||item.hidden===true||!await visibleTo(phone(req),item,req.user.uid))throw httpError(404,'Post not found.');res.set('Cache-Control','no-store').json({item});}));
 router.get('/posts',asyncRoute(async(req,res)=>{const rows=await ownedReelsFor(phone(req),req.user.uid);res.set('Cache-Control','no-store');res.json({items:rows.filter(x=>!['private','only_me','only-me'].includes(String(x.privacy||x.visibility||'public').toLowerCase().replace(/[ -]/g,'_')))});}));
 router.get('/private',asyncRoute(async(req,res)=>{const rows=await ownedReelsFor(phone(req),req.user.uid);res.set('Cache-Control','no-store');res.json({items:rows.filter(x=>['private','only_me','only-me'].includes(String(x.privacy||x.visibility||'public').toLowerCase().replace(/[ -]/g,'_')))});}));
 
@@ -245,88 +246,56 @@ router.put('/username',asyncRoute(async(req,res)=>{
 // their profile; removes interaction edges whose Reel no longer exists or is deleted.
 router.post('/maintenance/cleanup-profile',asyncRoute(async(req,res)=>{
  const user=ownedUser(req),ownerPhone=phone(req),uid=String(req.user.uid||'');
- const kinds=['savedReels','likedReels','repostedReels'];let removed=0,brokenPostsRemoved=0,collectionItemsRemoved=0;const brokenPostIds=[];
- const digits=String(ownerPhone).replace(/\D/g,'');
- const variants=[ownerPhone,digits.startsWith('27')?'0'+digits.slice(2):digits,digits.slice(-9)].filter(Boolean);
- const ownerFields=['userPhone','ownerPhone','userId','authorPhone','creatorPhone','phoneNumber'];
- const uidFields=['firebaseUid','authUid','authorUid','ownerUid','uid','authorId','ownerId','creatorId','createdBy'];
- const queries=[];
- for(const field of ownerFields)for(const value of [...new Set(variants)])queries.push(db().collection('reels').where(field,'==',value).limit(500).get().catch(()=>({docs:[]})));
- if(uid)for(const field of uidFields)queries.push(db().collection('reels').where(field,'==',uid).limit(1000).get().catch(()=>({docs:[]})));
- const ownMap=new Map();(await Promise.all(queries)).forEach(s=>s.docs.forEach(d=>ownMap.set(d.id,d)));
- const mediaOf=data=>{
-  const values=[data.videoUrl,data.imageUrl,data.photoUrl,data.mediaUrl,data.secure_url,data.media,data.url,data.video,data.image,
-   data.file?.secure_url,data.file?.url,data.media?.secure_url,data.media?.url,
-   ...(Array.isArray(data.images)?data.images.map(x=>typeof x==='string'?x:(x?.secure_url||x?.url||'')):[])];
-  return values.map(x=>typeof x==='string'?x:'').find(x=>/^https:\/\//i.test(x))||'';
+ const kinds=['savedReels','likedReels','repostedReels'];let removedInteractions=0,brokenPostsRemoved=0,collectionItemsRemoved=0,legacyOwnSavesRemoved=0;
+ const owned=await ownedReelsFor(ownerPhone,uid);const ownIds=new Set(owned.map(x=>String(x.id)));
+ // Include hidden/deleted owner records as well, using the same identity-field variants as profile listing.
+ const digits=String(ownerPhone).replace(/\D/g,'');const phoneValues=[...new Set([digits,digits.startsWith('27')?'0'+digits.slice(2):digits,digits.slice(-9),'+'+digits].filter(Boolean))];
+ const phoneFields=['userId','userPhone','ownerPhone','authorId','ownerId','authorPhone','creatorPhone','phone','phoneNumber','creatorId','createdBy'];
+ const uidFields=['uid','firebaseUid','authUid','authorUid','ownerUid'];const jobs=[];
+ for(const field of phoneFields)for(const value of phoneValues)jobs.push(db().collection('reels').where(field,'==',value).limit(1000).get().catch(()=>({docs:[]})));
+ if(uid)for(const field of uidFields.concat(['authorId','ownerId','userId','creatorId','createdBy']))jobs.push(db().collection('reels').where(field,'==',uid).limit(1000).get().catch(()=>({docs:[]})));
+ const docs=new Map();for(const d of owned)docs.set(String(d.id),{id:String(d.id),ref:db().collection('reels').doc(String(d.id)),data:d});
+ for(const page of await Promise.all(jobs))for(const d of page.docs){const data=d.data()||{};docs.set(d.id,{id:d.id,ref:d.ref,data});}
+ const mediaCandidates=data=>{
+  const values=[data.videoUrl,data.imageUrl,data.photoUrl,data.mediaUrl,data.secure_url,data.media,data.url,data.video,data.image,data.fileUrl,data.file?.secure_url,data.file?.url,data.media?.secure_url,data.media?.url];
+  for(const key of ['images','mediaUrls','photos','files'])if(Array.isArray(data[key]))for(const v of data[key])values.push(typeof v==='string'?v:(v?.secure_url||v?.url||v?.mediaUrl||''));
+  return [...new Set(values.map(v=>typeof v==='string'?v.trim():'').filter(Boolean))];
  };
- for(const doc of ownMap.values()){
-  const data=doc.data()||{},kind=String(data.type||data.contentType||data.mediaKind||'').toLowerCase();
-  const mime=String(data.mimeType||data.contentType||'').toLowerCase();
-  const isMediaPost=['video','photo','image','image/jpeg','image/png','image/webp'].includes(kind)||mime.startsWith('video/')||mime.startsWith('image/');
-  const media=mediaOf(data);let reason='';
-  if(isMediaPost&&!media)reason='missing_media_reference';
-  if(isMediaPost&&media&&!reason){
-   try{
-    const u=new URL(media);
-    if(u.protocol!=='https:'||u.hostname!=='res.cloudinary.com'||!u.pathname.includes('/lryyirgk/'))reason='invalid_media_reference';
-    else{
-     const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),6500);
-     try{const response=await fetch(media,{method:'HEAD',signal:controller.signal,redirect:'follow'});if(response.status===404||response.status===410)reason='missing_cloudinary_asset';}
-     finally{clearTimeout(timer);}
-    }
-   }catch(_){/* transient network failures never delete a post */}
-  }
-  if(isMediaPost&&reason&&data.deleted!==true){
-   await doc.ref.set({deleted:true,hidden:true,deletedAt:ts(),cleanupReason:reason,updatedAt:ts()},{merge:true});
-   brokenPostsRemoved++;brokenPostIds.push(doc.id);
-  }
- }
- // Broken owned posts are removed from every account's interaction lists, not only the owner's.
- if(brokenPostIds.length){
-  const users=await db().collection('users').select().get();let pending=[];
-  for(const userDoc of users.docs)for(const id of brokenPostIds)for(const kind of kinds){pending.push(userDoc.ref.collection(kind).doc(id));if(pending.length>=400){const batch=db().batch();pending.forEach(ref=>batch.delete(ref));await batch.commit();pending=[];}}
-  if(pending.length){const batch=db().batch();pending.forEach(ref=>batch.delete(ref));await batch.commit();}
-  for(const id of brokenPostIds){const reelRef=db().collection('reels').doc(id);for(const child of ['likes','saves','reposts']){const snap=await reelRef.collection(child).get();for(let i=0;i<snap.docs.length;i+=400){const batch=db().batch();snap.docs.slice(i,i+400).forEach(d=>batch.delete(d.ref));await batch.commit();}}}
- }
- for(const kind of kinds){
-  const ref=user.collection(kind);let cursor=null;
-  while(true){
-   let q=ref.limit(400);if(cursor)q=q.startAfter(cursor);
-   const snap=await q.get();if(snap.empty)break;cursor=snap.docs[snap.docs.length-1];
-   const stale=[];
-   for(const edge of snap.docs){
-    const id=String(edge.data()?.reelId||edge.id||'').trim();
-    if(!id){stale.push(edge.ref);continue;}
-    const reel=await db().collection('reels').doc(id).get();
-    if(!reel.exists||reel.data()?.deleted===true||reel.data()?.hidden===true)stale.push(edge.ref);
+ const ownerMatches=data=>{
+  const candidates=[data.userPhone,data.ownerPhone,data.authorPhone,data.phoneNumber,data.phone,data.userId,data.ownerId,data.authorId,data.creatorId,data.createdBy,data.uid,data.firebaseUid,data.authUid,data.authorUid,data.ownerUid].filter(v=>v!==undefined&&v!==null).map(String);
+  const norm=v=>{let n=String(v||'').replace(/\D/g,'');if(n.startsWith('00'))n=n.slice(2);if(n.length===10&&n.startsWith('0'))n='27'+n.slice(1);if(n.length===9)n='27'+n;return n;};
+  return candidates.some(v=>v===uid||(norm(v)&&norm(v)===norm(ownerPhone)));
+ };
+ const brokenIds=[];
+ for(const row of docs.values()){
+  const data=row.data||{};if(!ownerMatches(data))continue;
+  const type=String(data.type||data.postType||data.mediaType||data.mediaKind||'').toLowerCase();
+  const mime=String(data.mimeType||data.contentType||'').toLowerCase();const urls=mediaCandidates(data);
+  const expectsMedia=['video','photo','image','carousel','template','reel'].includes(type)||mime.startsWith('video/')||mime.startsWith('image/')||urls.length>0;
+  let reason='';
+  if(expectsMedia&&!urls.length)reason='missing_media_reference';
+  if(expectsMedia&&urls.length){
+   const usable=urls.find(v=>/^https:\/\//i.test(v));
+   if(!usable)reason='invalid_media_reference';
+   else if(/res\.cloudinary\.com\//i.test(usable)){
+    try{const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),9000);let response;try{response=await fetch(usable,{method:'HEAD',redirect:'follow',signal:controller.signal});if(response.status===405||response.status===501)response=await fetch(usable,{method:'GET',headers:{Range:'bytes=0-0'},redirect:'follow',signal:controller.signal});}finally{clearTimeout(timer);}if(response.status===404||response.status===410)reason='missing_cloudinary_asset';}
+    catch(_){/* A timeout, CORS/network failure, or transient provider failure is never treated as proof of deletion. */}
    }
-   for(let i=0;i<stale.length;i+=400){const batch=db().batch();stale.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();removed+=stale.slice(i,i+400).length;}
-   if(snap.size<400)break;
   }
+  if(reason&&data.deleted!==true){await row.ref.set({deleted:true,hidden:true,deletedAt:ts(),cleanupReason:reason,updatedAt:ts()},{merge:true});brokenIds.push(row.id);brokenPostsRemoved++;}
  }
- // Collections are independent of Saved/Favourites. Only remove entries when the
- // original Reel itself is missing/deleted; unsaving never changes a collection.
+ // Remove orphan interaction records for every interaction type. Never remove original public posts here.
+ const staleIds=new Set(brokenIds);
+ for(const kind of kinds){const ref=user.collection(kind);let cursor=null;while(true){let q=ref.limit(350);if(cursor)q=q.startAfter(cursor);const snap=await q.get();if(snap.empty)break;cursor=snap.docs[snap.docs.length-1];const stale=[];for(const edge of snap.docs){const id=String(edge.data()?.reelId||edge.id||'').trim();if(!id){stale.push(edge.ref);continue;}const post=await db().collection('reels').doc(id).get();if(!post.exists||post.data()?.deleted===true||post.data()?.hidden===true)stale.push(edge.ref);else if(kind==='savedReels'&&ownIds.has(id)&&edge.data()?.source!=='explicit_reel_save') {stale.push(edge.ref);legacyOwnSavesRemoved++;}}
+   for(let i=0;i<stale.length;i+=400){const batch=db().batch();stale.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();removedInteractions+=stale.slice(i,i+400).length;}if(snap.size<350)break;}}
+ if(brokenIds.length){
+  const users=await db().collection('users').select().get();const refs=[];for(const u of users.docs)for(const id of brokenIds)for(const kind of kinds)refs.push(u.ref.collection(kind).doc(id));for(let i=0;i<refs.length;i+=400){const batch=db().batch();refs.slice(i,i+400).forEach(ref=>batch.delete(ref));await batch.commit();}
+  for(const id of brokenIds){const rr=db().collection('reels').doc(id);for(const child of ['likes','saves','reposts']){const snap=await rr.collection(child).get();for(let i=0;i<snap.docs.length;i+=400){const batch=db().batch();snap.docs.slice(i,i+400).forEach(d=>batch.delete(d.ref));await batch.commit();}}}
+ }
+ // Collections remain independent from saves; remove only missing/deleted originals and recalculate each count.
  const collections=await user.collection('collections').limit(300).get();
- for(const col of collections.docs){
-  const itemsRef=col.ref.collection('items');let cursor=null;
-  while(true){
-   let q=itemsRef.limit(400);if(cursor)q=q.startAfter(cursor);
-   const page=await q.get();if(page.empty)break;cursor=page.docs[page.docs.length-1];
-   const stale=[];
-   for(const item of page.docs){
-    const id=String(item.data()?.reelId||item.id||'').trim();
-    if(!id){stale.push(item.ref);continue;}
-    const reel=await db().collection('reels').doc(id).get();
-    if(!reel.exists||reel.data()?.deleted===true||reel.data()?.hidden===true)stale.push(item.ref);
-   }
-   for(let i=0;i<stale.length;i+=400){const batch=db().batch();stale.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();collectionItemsRemoved+=stale.slice(i,i+400).length;}
-   if(page.size<400)break;
-  }
-  const remaining=await itemsRef.get();
-  await col.ref.set({itemCount:remaining.size,updatedAt:ts()},{merge:true});
- }
- res.set('Cache-Control','no-store').json({ok:true,removedInteractions:removed,brokenPostsRemoved,collectionItemsRemoved});
+ for(const col of collections.docs){const items=col.ref.collection('items');let cursor=null;while(true){let q=items.limit(350);if(cursor)q=q.startAfter(cursor);const page=await q.get();if(page.empty)break;cursor=page.docs[page.docs.length-1];const stale=[];for(const item of page.docs){const id=String(item.data()?.reelId||item.id||'');const post=id?await db().collection('reels').doc(id).get():null;if(!post?.exists||post.data()?.deleted===true||post.data()?.hidden===true)stale.push(item.ref);}for(let i=0;i<stale.length;i+=400){const batch=db().batch();stale.slice(i,i+400).forEach(r=>batch.delete(r));await batch.commit();collectionItemsRemoved+=stale.slice(i,i+400).length;}if(page.size<350)break;}const remain=await items.get();await col.ref.set({itemCount:remain.size,updatedAt:ts()},{merge:true});}
+ res.set('Cache-Control','no-store').json({ok:true,brokenPostsRemoved,removedInteractions,legacyOwnSavesRemoved,collectionItemsRemoved,checkedOwnedPosts:docs.size});
 }));
 
 module.exports=router;

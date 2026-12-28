@@ -140,7 +140,7 @@ async function toggleSubcollection(req,res,kind,countField) {
   await db().runTransaction(async tx=>{const [r,e]=await Promise.all([tx.get(reelRef),tx.get(edge)]);if(!r.exists)throw httpError(404,'Reel not found.');
     const userEdge=db().collection('users').doc(req.user.phone).collection(kind==='likes'?'likedReels':'savedReels').doc(reelId);
     if(e.exists){tx.delete(edge);tx.delete(userEdge);tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(-1)},{merge:true});}
-    else{tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(userEdge,{reelId, [kind==='likes'?'likedAt':'savedAt']:admin.firestore.FieldValue.serverTimestamp()});tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;}
+    else{tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp()});tx.set(userEdge,{reelId, [kind==='likes'?'likedAt':'savedAt']:admin.firestore.FieldValue.serverTimestamp(),...(kind==='saves'?{source:'explicit_reel_save'}:{})},{merge:true});tx.set(reelRef,{[countField]:admin.firestore.FieldValue.increment(1)},{merge:true});active=true;}
   });if(active&&kind==='likes'){const post=initial.data()||{},owner=normPhone(post.userId||post.userPhone||post.authorId||post.ownerPhone);await createNotification({recipientId:owner,actorId:req.user.phone,type:'like',reelId,reel:post,body:'liked your video'}).catch(e=>console.error('[notifications] like:',e.message));} res.json({active});
 }
 router.post('/reels/:reelId/view',asyncRoute(async(req,res)=>{
