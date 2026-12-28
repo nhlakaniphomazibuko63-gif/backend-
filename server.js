@@ -54,7 +54,7 @@ app.use(express.urlencoded({extended:false,limit:'100kb'}));app.use(express.json
 const authLimiter=rateLimit({windowMs:Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS||900000),max:Number(process.env.AUTH_RATE_LIMIT_MAX||12),standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Please wait and try again.'}});
 app.get('/health',(_req,res)=>res.json({ok:true,service:'nt-technologies-api',project:process.env.FIREBASE_PROJECT_ID||'n-technologies-d88d0',time:new Date().toISOString()}));
 // Deployment fingerprint: verify the exact code revision serving this API.
-app.get('/api/version',(_req,res)=>res.set('Cache-Control','no-store').json({version:'NT-v15.4+profile-icon-semantics+saved-unsave+collections-independent+cleanup'}));
+app.get('/api/version',(_req,res)=>res.set('Cache-Control','no-store').json({version:'NT-v15.5+profile-media-cleanup+explicit-saves+repost-profile-sync+drawer-theme'}));
 app.post('/api/premium/selar/webhook',asyncRoute(premiumModule.handleSelarWebhook));
 app.post('/api/locked-video-payments/payfast/itn',asyncRoute(lockedVideoPayments.handleItn));
 app.use('/api/auth/login',authLimiter);app.use('/api/auth/signup',authLimiter);app.use('/api/auth/forgot-pin',authLimiter);app.use('/api/auth',authRoutes);
