@@ -3,7 +3,50 @@ const express=require('express');
 const {AccessToken}=require('livekit-server-sdk');
 const {getDb,admin}=require('../lib/firebase');
 const {httpError,asyncRoute,normPhone}=require('../lib/http');
-const router=express.Router();const db=()=>getDb();const stamp=()=>admin.firestore.FieldValue.serverTimestamp();function variants(p){const n=normPhone(p);if(!n)return [];const local=n.startsWith('27')?'0'+n.slice(2):n;return [...new Set([n,local,'+'+n])];}async function hasEdge(owner,col,target){const docs=await Promise.all(variants(target).map(v=>db().collection('users').doc(owner).collection(col).doc(v).get()));return docs.some(x=>x.exists);}
+const router=express.Router();const db=()=>getDb();const stamp=()=>admin.firestore.FieldValue.serverTimestamp();
+// LIVE guest invitations are stored centrally so invitees can receive them from
+// the authenticated inbox endpoint. Keep this route before /:liveId routes.
+const guestInviteCollection=()=>db().collection('liveGuestInvites');
+async function getLiveForGuestInvite(liveId){const ref=db().collection('reels').doc(String(liveId));const snap=await ref.get();if(!snap.exists)throw httpError(404,'Live session not found.');const live=snap.data()||{};if(live.type!=='live'||live.status!=='live')throw httpError(410,'This Live has ended.');return {ref,live,host:normPhone(live.hostId||live.userId||live.userPhone)};}
+router.get('/guest-invites/inbox',asyncRoute(async(req,res)=>{
+ const snap=await guestInviteCollection().where('guestPhone','==',req.user.phone).limit(100).get();
+ const items=snap.docs.map(d=>({id:d.id,...d.data()})).filter(x=>x.status==='pending').slice(0,20);
+ res.set('Cache-Control','no-store');res.json({items});
+}));
+router.get('/:liveId/guest-invites',asyncRoute(async(req,res)=>{
+ const {live,host}=await getLiveForGuestInvite(req.params.liveId);if(host!==req.user.phone)throw httpError(403,'Only the LIVE host can view guest invitations.');
+ const snap=await guestInviteCollection().where('liveId','==',String(req.params.liveId)).limit(100).get();
+ const items=snap.docs.map(d=>({id:d.id,...d.data()}));
+ const activeGuests=items.filter(x=>x.status==='accepted').map(x=>({phone:x.guestPhone,name:x.guestName||x.guestPhone,tier:x.tier||'guest'}));
+ res.set('Cache-Control','no-store');res.json({items,activeGuests});
+}));
+router.post('/:liveId/guest-invites',asyncRoute(async(req,res)=>{
+ const {host}=await getLiveForGuestInvite(req.params.liveId);if(host!==req.user.phone)throw httpError(403,'Only the LIVE host can invite guests.');
+ const guestPhone=normPhone(req.body.guestPhone);if(!guestPhone)throw httpError(400,'A valid guest phone number is required.');if(guestPhone===host)throw httpError(400,'You cannot invite yourself.');
+ const guest=await db().collection('users').doc(guestPhone).get();if(!guest.exists)throw httpError(404,'NT account not found for this guest.');
+ const id=`${String(req.params.liveId)}_${guestPhone}`;const ref=guestInviteCollection().doc(id);const prior=await ref.get();
+ const item={liveId:String(req.params.liveId),hostPhone:host,hostName:String((await db().collection('users').doc(host).get()).data()?.name||host),liveTitle:String((await db().collection('reels').doc(String(req.params.liveId)).get()).data()?.title||'Live now'),guestPhone,guestName:String(guest.data()?.name||guestPhone),status:'pending',createdAt:stamp(),updatedAt:stamp()};
+ if(prior.exists&&['pending','accepted'].includes(String(prior.data()?.status)))throw httpError(409,'This guest has already been invited.');
+ await ref.set(item,{merge:true});res.status(201).json({ok:true,id,status:'pending'});
+}));
+router.delete('/:liveId/guest-invites/:guestPhone',asyncRoute(async(req,res)=>{
+ const {host}=await getLiveForGuestInvite(req.params.liveId);if(host!==req.user.phone)throw httpError(403,'Only the LIVE host can remove a guest.');
+ const guestPhone=normPhone(req.params.guestPhone);const ref=guestInviteCollection().doc(`${String(req.params.liveId)}_${guestPhone}`);await ref.set({status:'removed',updatedAt:stamp()},{merge:true});res.json({ok:true});
+}));
+router.post('/:liveId/guest-invites/:guestPhone/accept',asyncRoute(async(req,res)=>{
+ const {host}=await getLiveForGuestInvite(req.params.liveId);const guestPhone=normPhone(req.params.guestPhone);if(guestPhone!==req.user.phone)throw httpError(403,'This invitation belongs to another account.');
+ const ref=guestInviteCollection().doc(`${String(req.params.liveId)}_${guestPhone}`);const snap=await ref.get();if(!snap.exists||snap.data()?.status!=='pending')throw httpError(404,'Pending guest invitation not found.');
+ await ref.set({status:'accepted',acceptedAt:stamp(),updatedAt:stamp()},{merge:true});
+ // A guest needs publishing permission; the host identity remains the LIVE owner.
+ const token=await makeToken(req.user.phone,host,String(req.params.liveId),true);res.json(token);
+}));
+router.post('/:liveId/guest-invites/:guestPhone/decline',asyncRoute(async(req,res)=>{
+ const guestPhone=normPhone(req.params.guestPhone);if(guestPhone!==req.user.phone)throw httpError(403,'This invitation belongs to another account.');
+ const ref=guestInviteCollection().doc(`${String(req.params.liveId)}_${guestPhone}`);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Guest invitation not found.');await ref.set({status:'declined',updatedAt:stamp()},{merge:true});res.json({ok:true});
+}));
+router.post('/:liveId/guest-invites/leave',asyncRoute(async(req,res)=>{
+ const ref=guestInviteCollection().doc(`${String(req.params.liveId)}_${req.user.phone}`);await ref.set({status:'left',updatedAt:stamp()},{merge:true});res.json({ok:true});
+}));function variants(p){const n=normPhone(p);if(!n)return [];const local=n.startsWith('27')?'0'+n.slice(2):n;return [...new Set([n,local,'+'+n])];}async function hasEdge(owner,col,target){const docs=await Promise.all(variants(target).map(v=>db().collection('users').doc(owner).collection(col).doc(v).get()));return docs.some(x=>x.exists);}
 async function allowedToView(viewer,host,privacy){if(viewer===host||['public','everyone'].includes(privacy))return true;if(privacy==='followers')return hasEdge(host,'followers',viewer);if(privacy==='friends'){const [a,b]=await Promise.all([hasEdge(host,'contacts',viewer),hasEdge(viewer,'contacts',host)]);return a&&b;}return false;}
 function liveKitConfigured(){return process.env.LIVEKIT_URL&&process.env.LIVEKIT_API_KEY&&process.env.LIVEKIT_API_SECRET;}
 router.get('/discover',asyncRoute(async(req,res)=>{const viewer=req.user.phone,snap=await db().collection('reels').where('type','==','live').limit(300).get(),items=[];for(const d of snap.docs){const x={id:d.id,...d.data()};if(x.status!=='live')continue;const host=normPhone(x.hostId||x.userId||x.userPhone);if(await allowedToView(viewer,host,String(x.privacy||'public'))&&await allowedToView(viewer,host,String(x.whoCanJoin||'everyone')))items.push(x);}items.sort((a,b)=>(b.createdAt?.toMillis?.()||Date.parse(b.createdAt)||0)-(a.createdAt?.toMillis?.()||Date.parse(a.createdAt)||0));res.set('Cache-Control','no-store');res.json({items});}));
