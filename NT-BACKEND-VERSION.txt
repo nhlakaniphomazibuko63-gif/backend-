@@ -1,2 +1,2 @@
-NT Technologies Backend v15.18
-Scope: first profile Posts viewer interaction counters and repost feed synchronization.
+NT Technologies Backend v15.19
+Scope: exact Reel interaction counts, bounded search privacy checks, and repost interaction state.
