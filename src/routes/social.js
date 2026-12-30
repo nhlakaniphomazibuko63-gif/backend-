@@ -5,6 +5,16 @@ const { httpError, normPhone, asyncRoute } = require('../lib/http');
 const router = express.Router();
 const {createNotification}=require('../lib/notifications');
 const db = () => getDb();
+
+async function exactCount(ref){
+  try{const snap=await ref.count().get();return Math.max(0,Number(snap.data()?.count||0));}
+  catch(_){const snap=await ref.get();return snap.size;}
+}
+async function refreshReelCounter(ref,field,collection){
+  const count=await exactCount(ref.collection(collection));
+  await ref.set({[field]:count},{merge:true});
+  return count;
+}
 function variants(p){const n=normPhone(p);if(!n)return [];const local=n.startsWith('27')?'0'+n.slice(2):n;return [...new Set([n,local,'+'+n])];}
 async function hasEdge(owner,col,target){
   const snaps=await Promise.all(variants(target).map(v=>db().collection('users').doc(owner).collection(col).doc(v).get()));
@@ -164,14 +174,16 @@ async function toggleSubcollection(req,res,kind,countField) {
     }else active=hasAny;
   });
   if(changed&&active&&kind==='likes'){const post=initial.data()||{},owner=normPhone(post.userId||post.userPhone||post.authorId||post.ownerPhone);await createNotification({recipientId:owner,actorId:req.user.phone,type:'like',reelId,reel:post,body:'liked your video'}).catch(e=>console.error('[notifications] like:',e.message));}
-  const fresh=await reelRef.get();res.json({active,likesCount:Number(fresh.data()?.likesCount||0),savesCount:Number(fresh.data()?.savesCount||0)});
+  const exact=await refreshReelCounter(reelRef,countField,kind);
+  res.set('Cache-Control','no-store').json({active,[countField]:exact,likesCount:kind==='likes'?exact:undefined,savesCount:kind==='saves'?exact:undefined});
 }
 router.post('/reels/:reelId/view',asyncRoute(async(req,res)=>{
  const reelId=String(req.params.reelId||''),viewer=req.user.phone,ref=db().collection('reels').doc(reelId),edge=ref.collection('views').doc(viewer),watchSeconds=Math.min(3600,Math.max(0,Number(req.body.watchSeconds)||0)),source=String(req.body.source||'feed').slice(0,30);
  const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(viewer,snap.data()))throw httpError(403,'You cannot view this Reel.');
  let counted=false;await db().runTransaction(async tx=>{const [r,v]=await Promise.all([tx.get(ref),tx.get(edge)]);if(!r.exists)throw httpError(404,'Reel not found.');const patch={watchTimeSeconds:admin.firestore.FieldValue.increment(watchSeconds)};if(!v.exists){tx.create(edge,{userPhone:viewer,source,watchSeconds,createdAt:admin.firestore.FieldValue.serverTimestamp()});patch.viewsCount=admin.firestore.FieldValue.increment(1);counted=true;}else tx.set(edge,{source,watchSeconds,updatedAt:admin.firestore.FieldValue.serverTimestamp()},{merge:true});tx.set(ref,patch,{merge:true});});
  await db().collection('users').doc(viewer).collection('reelInteractions').add({kind:'view',reelId,watchSeconds,source,createdAt:admin.firestore.FieldValue.serverTimestamp()}).catch(()=>{});
- res.json({ok:true,counted});
+ const viewsCount=await refreshReelCounter(ref,'viewsCount','views');
+ res.set('Cache-Control','no-store').json({ok:true,counted,viewsCount});
 }));
 router.post('/reels/:reelId/reaction',asyncRoute(async(req,res)=>{
  const reelId=String(req.params.reelId||''),viewer=req.user.phone,type=String(req.body.type||''),emoji=String(req.body.emoji||'').slice(0,8);
@@ -206,9 +218,9 @@ router.post('/reels/:reelId/action',asyncRoute(async(req,res)=>{
  }else throw httpError(400,'Unsupported Reel action.');
  res.json({ok:true,action});
 }));
-router.post('/reels/:reelId/share',asyncRoute(async(req,res)=>{const ref=db().collection('reels').doc(req.params.reelId),snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(req.user.phone,snap.data()))throw httpError(403,'You cannot share this Reel.');const raw=String(req.body.eventId||'').replace(/[^A-Za-z0-9_-]/g,'').slice(0,80),eventId=raw||require('crypto').randomUUID(),edge=ref.collection('shares').doc(req.user.phone+'_'+eventId);let counted=false;await db().runTransaction(async tx=>{const [post,share]=await Promise.all([tx.get(ref),tx.get(edge)]);if(!post.exists)throw httpError(404,'Reel not found.');if(!share.exists){tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp(),channel:String(req.body.channel||'link').slice(0,30),eventId});tx.set(ref,{sharesCount:admin.firestore.FieldValue.increment(1)},{merge:true});counted=true;}});const fresh=await ref.get();res.set('Cache-Control','no-store');res.json({ok:true,counted,sharesCount:Number(fresh.data()?.sharesCount||0)});}));
+router.post('/reels/:reelId/share',asyncRoute(async(req,res)=>{const ref=db().collection('reels').doc(req.params.reelId),snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(req.user.phone,snap.data()))throw httpError(403,'You cannot share this Reel.');const raw=String(req.body.eventId||'').replace(/[^A-Za-z0-9_-]/g,'').slice(0,80),eventId=raw||require('crypto').randomUUID(),edge=ref.collection('shares').doc(req.user.phone+'_'+eventId);let counted=false;await db().runTransaction(async tx=>{const [post,share]=await Promise.all([tx.get(ref),tx.get(edge)]);if(!post.exists)throw httpError(404,'Reel not found.');if(!share.exists){tx.create(edge,{phone:req.user.phone,createdAt:admin.firestore.FieldValue.serverTimestamp(),channel:String(req.body.channel||'link').slice(0,30),eventId});tx.set(ref,{sharesCount:admin.firestore.FieldValue.increment(1)},{merge:true});counted=true;}});const sharesCount=await refreshReelCounter(ref,'sharesCount','shares');res.set('Cache-Control','no-store');res.json({ok:true,counted,sharesCount});}));
 router.get('/reels/:reelId/comments',asyncRoute(async(req,res)=>{const ref=db().collection('reels').doc(req.params.reelId);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(req.user.phone,snap.data()))throw httpError(403,'You cannot view comments.');const comments=await ref.collection('comments').orderBy('createdAt','asc').limit(300).get();res.json({items:comments.docs.map(d=>({id:d.id,...d.data()}))});}));
-router.post('/reels/:reelId/comments',asyncRoute(async(req,res)=>{const text=String(req.body.text||'').trim().slice(0,2000);if(!text)throw httpError(400,'Comment cannot be empty.');const ref=db().collection('reels').doc(req.params.reelId);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(req.user.phone,snap.data()))throw httpError(403,'You cannot comment on this Reel.');const user=await db().collection('users').doc(req.user.phone).get();const comment={text,phone:req.user.phone,userId:req.user.phone,name:String(user.data()?.name||req.user.phone),createdAt:admin.firestore.FieldValue.serverTimestamp()};const commentRef=await ref.collection('comments').add(comment);await ref.update({commentsCount:admin.firestore.FieldValue.increment(1)});res.status(201).json({id:commentRef.id,...comment,createdAt:new Date().toISOString()});}));
+router.post('/reels/:reelId/comments',asyncRoute(async(req,res)=>{const text=String(req.body.text||'').trim().slice(0,2000);if(!text)throw httpError(400,'Comment cannot be empty.');const ref=db().collection('reels').doc(req.params.reelId);const snap=await ref.get();if(!snap.exists)throw httpError(404,'Reel not found.');if(!await canSeeReel(req.user.phone,snap.data()))throw httpError(403,'You cannot comment on this Reel.');const user=await db().collection('users').doc(req.user.phone).get();const comment={text,phone:req.user.phone,userId:req.user.phone,name:String(user.data()?.name||req.user.phone),createdAt:admin.firestore.FieldValue.serverTimestamp()};const commentRef=await ref.collection('comments').add(comment);const commentsCount=await refreshReelCounter(ref,'commentsCount','comments');res.status(201).json({id:commentRef.id,...comment,commentsCount,createdAt:new Date().toISOString()});}));
 
 router.post('/users/:phone/report',asyncRoute(async(req,res)=>{
  const target=normPhone(req.params.phone),reporter=normPhone(req.user.phone);if(!target||target===reporter)throw httpError(400,'Invalid account to report.');

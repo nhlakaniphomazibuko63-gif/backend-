@@ -29,7 +29,7 @@ router.get('/',asyncRoute(async(req,res)=>{
  ]);
  const users=us.docs.map(d=>{const u=d.data()||{};return {id:d.id,phone:d.id,...u,photo:u.photo||u.photoURL||u.avatar||''};}).filter(u=>[u.name,u.displayName,u.username,u.userName,u.phone].join(' ').toLowerCase().includes(q));
  const posts=[];
- for(const d of rs.docs){const x={id:d.id,...d.data()};const hay=[x.text,x.caption,x.title,x.sound,x.location,x.user,x.username,x.userPhone,Array.isArray(x.hashtags)?x.hashtags.join(' '):x.hashtags].join(' ').toLowerCase();if(await canSee(viewer,x,req.user.uid)&&hay.includes(q))posts.push(x);}
+ for(const d of rs.docs){const x={id:d.id,...d.data()};const hay=[x.text,x.caption,x.title,x.sound,x.location,x.user,x.username,x.userPhone,Array.isArray(x.hashtags)?x.hashtags.join(' '):x.hashtags].join(' ').toLowerCase();if(hay.includes(q)&&await canSee(viewer,x,req.user.uid))posts.push(x);}
  const allBusinesses=bs.docs.map(d=>({id:d.id,...d.data()})).filter(b=>b.status==='published'||b.isPaidBusiness);
  const seeds=allBusinesses.filter(b=>[b.name,b.businessName,b.category,b.location,b.bio,b.description].join(' ').toLowerCase().includes(q));
  const relatedCategories=new Set(seeds.map(b=>String(b.category||'').toLowerCase()).filter(Boolean));
