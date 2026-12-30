@@ -85,6 +85,27 @@ router.get('/feed-v2',asyncRoute(async(req,res)=>{
  const items=[];let last=null,hasMore=false,loops=0;
  while(items.length<limit&&loops++<8){let q=db().collection('reels').orderBy('createdAt','desc').limit(100);if(cursorSnap)q=q.startAfter(cursorSnap);const snap=await q.get();if(snap.empty)break;let filled=false;for(const doc of snap.docs){last=doc;const item=doc.data()||{};if(!item.deleted&&item.hidden!==true&&await canViewerRead(viewer,item,req.user.uid)){const created=item.createdAt?.toDate?.().toISOString?.()||item.createdAt||null;let output={id:doc.id,...item,createdAt:created};if(!reelOwnerMatches(item,viewer,req.user.uid))delete output.creatorSelarEmail;if(item.boostedUntil)output.boostedUntil=item.boostedUntil?.toDate?.().toISOString?.()||item.boostedUntil;if(item.lockedVideo===true&&!reelOwnerMatches(item,viewer,req.user.uid)){const unlockId=crypto.createHash('sha256').update(`${doc.id}:${normPhone(viewer)}`).digest('hex');const unlock=await db().collection('reelVideoUnlocks').doc(unlockId).get();if(!(unlock.exists&&unlock.data()?.status==='verified')){output={...output,locked:true,lockedVideo:true,unlockPriceRand:Number(item.lockedVideoPriceCents||0)/100,media:'',videoUrl:'',imageUrl:'',photoUrl:'',mediaUrl:'',secure_url:'',url:'',video:'',image:'',images:[]};}else{output.unlocked=true;output.unlockPriceRand=Number(item.lockedVideoPriceCents||0)/100;}}items.push(output);if(items.length>=limit){filled=true;break;}}}if(last)cursorSnap=last;if(filled){hasMore=true;break;}if(snap.size<100){hasMore=false;break;}hasMore=true;
  }
+ // Repost feed entries reuse the original Reel document and its interaction counters.
+ // A bounded read (viewer + up to 25 followed accounts, 5 recent reposts each) keeps
+ // the feed responsive while making reposts visible to the reposter and their followers.
+ try{
+  const followingSnap=await db().collection('users').doc(viewer).collection('following').limit(25).get();
+  const people=[{phone:viewer},...followingSnap.docs.map(d=>({phone:d.id}))];
+  const repostSets=await Promise.all(people.map(async person=>{
+   const userSnap=await db().collection('users').doc(person.phone).get().catch(()=>null),userData=userSnap?.data()||{};
+   const edges=await db().collection('users').doc(person.phone).collection('repostedReels').orderBy('repostedAt','desc').limit(5).get().catch(()=>({docs:[]}));
+   return {phone:person.phone,name:String(userData.name||userData.displayName||userData.username||person.phone),edges:edges.docs};
+  }));
+  const repostEntries=[];
+  for(const person of repostSets)for(const edge of person.edges){
+   const reelId=String(edge.data()?.reelId||edge.id);if(!reelId)continue;
+   const postSnap=await db().collection('reels').doc(reelId).get();if(!postSnap.exists)continue;
+   const post=postSnap.data()||{};if(post.deleted||post.hidden===true||!await canViewerRead(viewer,post,req.user.uid))continue;
+   const repostedAt=edge.data()?.repostedAt||edge.data()?.createdAt||post.createdAt;
+   repostEntries.push({id:postSnap.id,...post,createdAt:repostedAt?.toDate?.().toISOString?.()||repostedAt||null,originalCreatedAt:post.createdAt?.toDate?.().toISOString?.()||post.createdAt||null,feedEntryType:'repost',feedEntryId:'repost_'+person.phone+'_'+postSnap.id,repostedByPhone:person.phone,repostedByName:person.name,_repostedByMe:person.phone===viewer});
+  }
+  const seenReposts=new Set();for(const entry of repostEntries){if(seenReposts.has(entry.feedEntryId))continue;seenReposts.add(entry.feedEntryId);items.unshift(entry);}
+ }catch(err){console.warn('[reels feed] repost entries unavailable:',err.message);}
  // Legacy posts without createdAt are excluded by orderBy. If the first ordered
  // page is empty, make one bounded compatibility pass for those older records.
  if(!items.length&&!cursor){const legacy=await db().collection('reels').limit(500).get();for(const doc of legacy.docs){const item=doc.data()||{};if(item.createdAt||item.deleted||item.hidden===true||!await canViewerRead(viewer,item,req.user.uid))continue;items.push({id:doc.id,...item,createdAt:null});if(items.length>=limit)break;}}
